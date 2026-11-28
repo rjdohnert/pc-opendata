@@ -280,6 +280,13 @@ static bool is_statement_complete(const char* str) {
 int main(int argc, char** argv) {
     hotpatch_capture_launch(argc, argv);
     if (!hotpatch_child_bootstrap()) return 1;
+#ifdef _WIN32
+    HANDLE hConsoleOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD consoleMode = 0;
+    if (hConsoleOut != INVALID_HANDLE_VALUE && GetConsoleMode(hConsoleOut, &consoleMode)) {
+        SetConsoleMode(hConsoleOut, consoleMode | 0x0004); /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */
+    }
+#endif
     /* Create the user config and error report on first launch, then load
        saved defaults. */
     ensure_user_config_exists();
@@ -454,7 +461,22 @@ int main(int argc, char** argv) {
             const char* fmt = argv[++i];
             if (!strcmp(fmt, "csv") || !strcmp(fmt, "CSV")) g_output_format = FORMAT_CSV;
             else if (!strcmp(fmt, "json") || !strcmp(fmt, "JSON")) g_output_format = FORMAT_JSON;
+            else if (!strcmp(fmt, "jsonl") || !strcmp(fmt, "JSONL")) g_output_format = FORMAT_JSONL;
+            else if (!strcmp(fmt, "html") || !strcmp(fmt, "HTML")) g_output_format = FORMAT_HTML;
             else g_output_format = FORMAT_TABLE;
+        }
+        else if (!strcmp(argv[i], "--on-error-stop")) { g_on_error_stop = true; continue; }
+        else if (!strcmp(argv[i], "--check-sql")) {
+            const char* check_sql = argv[++i];
+            bool check_quit = false;
+            QueryResultCapture chk_cap = { .silent = true };
+            g_result_capture = &chk_cap;
+            bool chk_ok = execute_console_statement(check_sql, &check_quit);
+            g_result_capture = NULL;
+            free(chk_cap.rows);
+            if (chk_ok) puts("SQL validation: PASS (valid syntax and schema).");
+            else puts("SQL validation: FAIL (syntax or semantic error).");
+            return chk_ok ? 0 : 1;
         }
         else if (!strcmp(argv[i], "--execute") || !strcmp(argv[i], "-e")) execute_sql = argv[++i];
         else if (!strcmp(argv[i], "--backup-interval")) {
@@ -636,7 +658,7 @@ int main(int argc, char** argv) {
             puts("PONG");
         } else if (execute_sql) {
             bool quit = false;
-            execute_console_statement(execute_sql, &quit);
+            if (!execute_console_statement(execute_sql, &quit) || g_errors > 0) ready = false;
         } else if (is_server) {
             ServerConfig cfg = { server_port, bind_ip, is_tcps,
                 cluster_enabled && !is_tcps ? NULL : cert_path,
@@ -714,10 +736,12 @@ int main(int argc, char** argv) {
             } else {
                 bool quit = false;
                 size_t buf_used = 0;
+                int line_num = 1;
                 while (!quit) {
                     char prompt[128];
                     if (is_term) {
                         if (buf_used == 0) {
+                            line_num = 1;
                             if (g_path[0]) {
                                 const char* base = g_path;
                                 for (const char* p = g_path; *p; p++) {
@@ -729,7 +753,7 @@ int main(int argc, char** argv) {
                                 snprintf(prompt, sizeof(prompt), "opendata> ");
                             }
                         } else {
-                            snprintf(prompt, sizeof(prompt), "   ...> ");
+                            snprintf(prompt, sizeof(prompt), "  %2d -> ", line_num + 1);
                         }
                     } else {
                         prompt[0] = '\0';
@@ -747,6 +771,7 @@ int main(int argc, char** argv) {
                         execute_console_statement(buf, &quit);
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         continue;
                     }
 
@@ -756,10 +781,21 @@ int main(int argc, char** argv) {
                         line_cmd[cmd_i++] = uppercase_ascii(*line_ptr++);
                     }
                     line_cmd[cmd_i] = '\0';
-                    if (!strcmp(line_cmd, "\\C") || !strcmp(line_cmd, "CANCEL")) {
+                    if (!strcmp(line_cmd, "\\C") || !strcmp(line_cmd, "CANCEL") ||
+                        !strcmp(line_cmd, "\\R") || !strcmp(line_cmd, "RESET")) {
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         puts("Query buffer cleared.");
+                        continue;
+                    }
+                    if (!strcmp(line_cmd, "\\P") || !strcmp(line_cmd, "PRINT")) {
+                        if (buf_used > 0) {
+                            printf("--- Multi-Line Buffer (line 1..%d) ---\n%s\n--------------------------------------\n",
+                                   line_num, buf);
+                        } else {
+                            puts("Query buffer is empty.");
+                        }
                         continue;
                     }
 
@@ -768,6 +804,7 @@ int main(int argc, char** argv) {
                         report_database_error("statement exceeds input limit");
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         continue;
                     }
 
@@ -775,11 +812,13 @@ int main(int argc, char** argv) {
                     memcpy(buf + buf_used, expanded, elen);
                     buf_used += elen;
                     buf[buf_used] = '\0';
+                    line_num++;
 
                     if (is_statement_complete(buf)) {
                         execute_console_statement(buf, &quit);
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         if (fflush(stdout) == EOF) { report_database_error("output write failed"); break; }
                     }
                 }

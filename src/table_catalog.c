@@ -79,6 +79,10 @@ Database* copy_database(const Database* source) {
     memcpy(copy->users, source->users, (size_t)source->user_count * sizeof(UserAccount));
     copy->grant_count = source->grant_count;
     memcpy(copy->grants, source->grants, (size_t)source->grant_count * sizeof(TableGrant));
+    copy->view_count = source->view_count;
+    memcpy(copy->views, source->views, (size_t)source->view_count * sizeof(ViewDef));
+    copy->trigger_count = source->trigger_count;
+    memcpy(copy->triggers, source->triggers, (size_t)source->trigger_count * sizeof(TriggerDef));
     for (int t = 0; t < source->table_count; t++) {
         Table* dest = &copy->tables[t];
         *dest = source->tables[t];
@@ -112,6 +116,96 @@ int find_table_index(const Database* db, const char* name) {
     for (int t = 0; t < db->table_count; t++)
         if (strcmp(db->tables[t].name, name) == 0) return t;
     return -1;
+}
+
+int find_view_index(const Database* db, const char* name) {
+    if (!db || !name) return -1;
+    for (int v = 0; v < db->view_count; v++)
+        if (strcmp(db->views[v].name, name) == 0) return v;
+    return -1;
+}
+
+bool execute_create_view_in_db(Database* db, const char* name, const char* query, bool replace) {
+    if (!db || !name || !query) return false;
+    int existing = find_view_index(db, name);
+    if (existing >= 0) {
+        if (!replace) return report_database_error("view %s already exists", name);
+        snprintf(db->views[existing].query, sizeof(db->views[existing].query), "%s", query);
+        return true;
+    }
+    if (find_table_index(db, name) >= 0) {
+        return report_database_error("a table named %s already exists", name);
+    }
+    if (db->view_count >= MAX_VIEWS) {
+        return report_database_error("view limit (%d) reached", MAX_VIEWS);
+    }
+    snprintf(db->views[db->view_count].name, sizeof(db->views[0].name), "%s", name);
+    snprintf(db->views[db->view_count].query, sizeof(db->views[0].query), "%s", query);
+    db->view_count++;
+    return true;
+}
+
+bool execute_drop_view_in_db(Database* db, const char* name, bool if_exists) {
+    if (!db || !name) return false;
+    int idx = find_view_index(db, name);
+    if (idx < 0) {
+        if (if_exists) return true;
+        return report_database_error("view %s does not exist", name);
+    }
+    for (int i = idx; i + 1 < db->view_count; i++) {
+        db->views[i] = db->views[i + 1];
+    }
+    db->view_count--;
+    return true;
+}
+
+Table* materialize_view_as_table(Database* db, const ViewDef* view) {
+    if (!db || !view) return NULL;
+    Parser vp = {0};
+    vp.cursor = view->query;
+    scan_next_token(&vp);
+    QueryResultCapture capture = {0};
+    capture.silent = true;
+    QueryResultCapture* prev = g_result_capture;
+    g_result_capture = &capture;
+    bool ok = false;
+    if (consume_keyword(&vp, "SELECT")) {
+        ok = execute_select_query(&vp);
+    } else if (consume_keyword(&vp, "WITH")) {
+        ok = execute_with_query(&vp);
+    }
+    g_result_capture = prev;
+    if (!ok) {
+        free(capture.rows);
+        return NULL;
+    }
+    Table* t = calloc(1, sizeof(*t));
+    if (!t) { free(capture.rows); return NULL; }
+    snprintf(t->name, sizeof(t->name), "%s", view->name);
+    t->col_count = capture.col_count;
+    for (int c = 0; c < capture.col_count; c++) {
+        snprintf(t->columns[c].name, sizeof(t->columns[c].name), "%s", capture.col_names[c]);
+        t->columns[c].type = TYPE_VARCHAR2;
+        t->columns[c].size = 255;
+        t->columns[c].nullable = true;
+    }
+    if (!allocate_table_storage(t, capture.row_count > 0 ? capture.row_count : 16)) {
+        free(t); free(capture.rows); return NULL;
+    }
+    for (int r = 0; r < capture.row_count; r++) {
+        t->rows[r] = (Row){0};
+        for (int c = 0; c < capture.col_count; c++) {
+            t->rows[r].values[c] = capture.rows[r][c];
+        }
+    }
+    t->row_count = capture.row_count;
+    free(capture.rows);
+    if (db->table_count >= MAX_TABLES) {
+        release_table_storage(t); free(t); return NULL;
+    }
+    db->tables[db->table_count++] = *t;
+    free(t);
+    return &db->tables[db->table_count - 1];
 }
 
 int find_column_index(const Table* table, const char* name) {
@@ -207,4 +301,81 @@ int run_autovacuum_sweep(Database* db) {
         }
     }
     return vacuumed;
+}
+
+static int str_ci_cmp(const char* a, const char* b) {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *b) {
+        char ca = uppercase_ascii(*a);
+        char cb = uppercase_ascii(*b);
+        if (ca != cb) return (int)((unsigned char)ca - (unsigned char)cb);
+        a++; b++;
+    }
+    return (int)((unsigned char)uppercase_ascii(*a) - (unsigned char)uppercase_ascii(*b));
+}
+
+THREAD_LOCAL static int g_trigger_depth = 0;
+
+int find_trigger_index(const Database* db, const char* name) {
+    if (!db || !name) return -1;
+    for (int i = 0; i < db->trigger_count; i++) {
+        if (!str_ci_cmp(db->triggers[i].name, name)) return i;
+    }
+    return -1;
+}
+
+bool execute_create_trigger_in_db(Database* db, const char* name, const char* table_name,
+                                  TriggerTime timing, TriggerEvent event, const char* action_sql, bool replace) {
+    if (!db || !name || !table_name || !action_sql) return false;
+    int existing = find_trigger_index(db, name);
+    if (existing >= 0) {
+        if (!replace) return report_database_error("trigger '%s' already exists", name);
+        snprintf(db->triggers[existing].table_name, sizeof(db->triggers[0].table_name), "%s", table_name);
+        db->triggers[existing].timing = timing;
+        db->triggers[existing].event = event;
+        snprintf(db->triggers[existing].action_sql, sizeof(db->triggers[0].action_sql), "%s", action_sql);
+        db->triggers[existing].enabled = true;
+        return true;
+    }
+    if (db->trigger_count >= MAX_TRIGGERS) {
+        return report_database_error("trigger limit (%d) reached", MAX_TRIGGERS);
+    }
+    int idx = db->trigger_count++;
+    snprintf(db->triggers[idx].name, sizeof(db->triggers[0].name), "%s", name);
+    snprintf(db->triggers[idx].table_name, sizeof(db->triggers[0].table_name), "%s", table_name);
+    db->triggers[idx].timing = timing;
+    db->triggers[idx].event = event;
+    snprintf(db->triggers[idx].action_sql, sizeof(db->triggers[0].action_sql), "%s", action_sql);
+    db->triggers[idx].enabled = true;
+    return true;
+}
+
+bool execute_drop_trigger_in_db(Database* db, const char* name, bool if_exists) {
+    if (!db || !name) return false;
+    int idx = find_trigger_index(db, name);
+    if (idx < 0) {
+        if (if_exists) return true;
+        return report_database_error("trigger '%s' does not exist", name);
+    }
+    for (int i = idx; i + 1 < db->trigger_count; i++) {
+        db->triggers[i] = db->triggers[i + 1];
+    }
+    db->trigger_count--;
+    return true;
+}
+
+void fire_table_triggers(Database* db, const char* table_name, TriggerTime timing, TriggerEvent event) {
+    if (!db || !table_name || g_trigger_depth >= 8) return;
+    g_trigger_depth++;
+    for (int i = 0; i < db->trigger_count; i++) {
+        const TriggerDef* trig = &db->triggers[i];
+        if (trig->enabled && trig->timing == timing && (trig->event & event) &&
+            !str_ci_cmp(trig->table_name, table_name)) {
+            bool quit = false;
+            execute_console_statement(trig->action_sql, &quit);
+        }
+    }
+    g_trigger_depth--;
 }

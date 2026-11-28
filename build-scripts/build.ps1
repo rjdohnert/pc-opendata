@@ -101,7 +101,7 @@ $candidate = Join-Path $stage $binaryName
         }
     }
     if ($Configuration -eq 'Release') { $arguments += '-O2' }
-    if ($isWindowsHost) { $arguments += @('-lws2_32', '-lsecur32', '-ladvapi32', '-lwldap32') }
+    if ($isWindowsHost) { $arguments += @('-lws2_32', '-lsecur32', '-ladvapi32', '-lwldap32', '-lcrypt32') }
     elseif ($Configuration -eq 'Debug') { $arguments += '-O0' }
     if ($isWindowsHost -and $compilerName -match '^clang') {
         $arguments += @('-gcodeview', '-Xlinker', '/DEBUG', '-Xlinker',

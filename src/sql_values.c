@@ -1,4 +1,11 @@
 #include "database_engine.h"
+#ifdef _WIN32
+#include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <openssl/md5.h>
+#endif
 
 bool is_identifier_start(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
@@ -176,9 +183,9 @@ double vector_sq8_l2_distance(const VectorSQ8* a, const VectorSQ8* b) {
 }
 
 double vector_cosine_distance(const char* a, const char* b) {
-    float va[64], vb[64];
-    int da = parse_vector_floats(a, va, 64);
-    int db = parse_vector_floats(b, vb, 64);
+    float va[VECTOR_MAX_DIM], vb[VECTOR_MAX_DIM];
+    int da = parse_vector_floats(a, va, VECTOR_MAX_DIM);
+    int db = parse_vector_floats(b, vb, VECTOR_MAX_DIM);
     if (da <= 0 || da != db) return 1.0;
     double dot = 0.0, na = 0.0, nb = 0.0;
     int i = 0;
@@ -206,9 +213,9 @@ double vector_cosine_distance(const char* a, const char* b) {
 }
 
 double vector_l2_distance(const char* a, const char* b) {
-    float va[64], vb[64];
-    int da = parse_vector_floats(a, va, 64);
-    int db = parse_vector_floats(b, vb, 64);
+    float va[VECTOR_MAX_DIM], vb[VECTOR_MAX_DIM];
+    int da = parse_vector_floats(a, va, VECTOR_MAX_DIM);
+    int db = parse_vector_floats(b, vb, VECTOR_MAX_DIM);
     if (da <= 0 || da != db) return 1e30;
     double sum_sq = 0.0;
     int i = 0;
@@ -235,14 +242,99 @@ bool is_valid_column_value(const ColumnDef* column, const Value* value) {
     if (value->is_null) return column->nullable;
     if (column->type == TYPE_VECTOR) {
         if (strlen(value->text) >= MAX_VAL_LEN) return false;
-        float vec[64];
-        int dim = parse_vector_floats(value->text, vec, 64);
+        float vec[VECTOR_MAX_DIM];
+        int dim = parse_vector_floats(value->text, vec, VECTOR_MAX_DIM);
         return dim == column->size;
     }
-    if (strlen(value->text) > (size_t)column->size) return false;
+    int max_size = column->size > 0 ? column->size : (column->type == TYPE_NUMBER ? 40 : MAX_VAL_LEN);
+    if (strlen(value->text) > (size_t)max_size) return false;
     if (column->type == TYPE_NUMBER) {
         char normalized[MAX_VAL_LEN];
         return normalize_decimal(value->text, normalized) && strcmp(normalized, value->text) == 0;
     }
     return column->type != TYPE_DATE || (strlen(value->text) == 19 && is_valid_datetime(value->text));
+}
+
+static void bin_to_hex(const unsigned char* data, size_t len, char* hex_out) {
+    static const char hex_table[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        hex_out[i * 2] = hex_table[(data[i] >> 4) & 0x0F];
+        hex_out[i * 2 + 1] = hex_table[data[i] & 0x0F];
+    }
+    hex_out[len * 2] = '\0';
+}
+
+void compute_sha256_hex(const void* data, size_t len, char hex_out[65]) {
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    hex_out[0] = '\0';
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0) {
+        if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+            if (BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) >= 0) {
+                unsigned char digest[32];
+                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
+                    bin_to_hex(digest, sizeof(digest), hex_out);
+                }
+            }
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+#else
+    unsigned char digest[32];
+    SHA256((const unsigned char*)data, len, digest);
+    bin_to_hex(digest, sizeof(digest), hex_out);
+#endif
+}
+
+void compute_md5_hex(const void* data, size_t len, char hex_out[33]) {
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    hex_out[0] = '\0';
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, NULL, 0) >= 0) {
+        if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+            if (BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) >= 0) {
+                unsigned char digest[16];
+                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
+                    bin_to_hex(digest, sizeof(digest), hex_out);
+                }
+            }
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+#else
+    unsigned char digest[16];
+    unsigned int dlen = 0;
+    EVP_Digest(data, len, digest, &dlen, EVP_md5(), NULL);
+    bin_to_hex(digest, sizeof(digest), hex_out);
+#endif
+}
+
+void generate_uuid_v4(char out[37]) {
+    unsigned char b[16];
+#ifdef _WIN32
+    if (BCryptGenRandom(NULL, b, (ULONG)sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+        for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
+    }
+#else
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f) {
+        if (fread(b, 1, sizeof(b), f) != sizeof(b)) {
+            for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
+        }
+        fclose(f);
+    } else {
+        for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
+    }
+#endif
+    b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);
+    b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);
+    snprintf(out, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3],
+             (unsigned)b[4], (unsigned)b[5], (unsigned)b[6], (unsigned)b[7],
+             (unsigned)b[8], (unsigned)b[9], (unsigned)b[10], (unsigned)b[11],
+             (unsigned)b[12], (unsigned)b[13], (unsigned)b[14], (unsigned)b[15]);
 }

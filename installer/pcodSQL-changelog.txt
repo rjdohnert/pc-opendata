@@ -255,4 +255,239 @@ cross-platform compatibility across Windows, Linux, and Solaris.
 * Documentation:
   - Fully updated README.md and user_guide.md detailing all newly implemented
     subsystems, commands, configuration switches, and architectural highlights.
+
+
+7. ENTERPRISE HARDENING & SCALABILITY ENHANCEMENTS (v27.0.1)
+--------------------------------------------------------------------------------
+* Commit-Aware Two-Pass WAL Crash Recovery:
+  - Upgraded wal_recover_and_replay_to_timestamp() to a two-pass ARIES-style
+    recovery engine:
+    * Pass 1: Analysis pass validates CRCs and collects committed transaction IDs.
+    * Pass 2: Redo pass exclusively applies page deltas from committed transactions,
+      preventing uncommitted or aborted transaction deltas from corrupting pages.
+
+* Scalable High-Dimensional AI Vector Search (HNSW Indexing):
+  - Expanded vector dimensions from 64 to 1,536 (supporting standard LLM embeddings
+    from OpenAI text-embedding-3/ada-002, Cohere, Hugging Face, and BERT).
+  - Increased HNSW graph capacity ceiling from 4,096 to 65,536 nodes.
+  - Implemented 4-way SIMD loop unrolling for Euclidean L2 and Cosine similarity
+    distance metrics, accelerating vector search throughput by up to 4x.
+
+* Multi-Writer Concurrency & Session Transaction Isolation:
+  - Fixed network reactor transaction state management so non-conflicting autocommit
+    and read queries from concurrent client sessions do not overwrite active transaction
+    ownership (g_wire_transaction_owner).
+  - Preserved session-level locking and transaction isolation across concurrent sockets.
+
+* Slotted Disk Storage Free Page Reclamation:
+  - Implemented buffer_pool_free_page() utilizing PAGE_TYPE_FREE page headers.
+  - Updated buffer_pool_alloc_page() to scan for and recycle previously freed slotted
+    pages before expanding on-disk database file boundaries, eliminating monotonic
+    disk bloat on table updates and vacuums.
+
+* PostgreSQL Virtual System Catalogs for GUI Introspection:
+  - Implemented synthesized virtual system catalog tables:
+    * pg_catalog.pg_database (datname, encoding, datcollate, datctype)
+    * pg_catalog.pg_tables / information_schema.tables (schemaname, tablename, tableowner)
+    * pg_catalog.pg_namespace (nspname, nspowner)
+    * pg_catalog.pg_class (relname, relkind, relnamespace)
+  - Enables zero-configuration GUI client introspection and schema navigation in
+    DBeaver, pgAdmin, and DataGrip.
+
+* Extended SQL Functions & Metadata Expressions:
+  - Added native evaluators for VERSION(), CURRENT_SCHEMA(), CURRENT_DATABASE(),
+    and CURRENT_TIMESTAMP in both tableless and table-backed projections.
+  - Hardened string boundary allocations and projection typing across scalar functions.
+
+
+8. INTERACTIVE SHELL ERGONOMICS & DEVELOPER EXPERIENCE (v27.0.2)
+--------------------------------------------------------------------------------
+* Live Syntax Highlighting & Ghost Suggestions:
+  - Integrated real-time inline ghost suggestions matching command history in dimmed
+    ANSI (\033[90m) text ahead of the cursor.
+  - Pressing Right Arrow (at line end) or End instantly auto-accepts the suggestion.
+  - Enabled native Windows virtual terminal processing (ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+    for seamless, zero-dependency ANSI color sequences on Windows 10/11/Server.
+
+* Context-Aware Schema Autocompletion:
+  - Upgraded Tab completion from flat keyword matching to clause-aware intelligence:
+    * After FROM, JOIN, INTO, UPDATE, TABLE, DESCRIBE, and .inspect: completes table names.
+    * After SELECT, WHERE, AND, OR, ON, SET, BY, and HAVING: completes column names with
+      data type indicators in candidate listings.
+    * After '.' or '\': completes interactive dot-commands and shortcuts.
+    * Starts of lines complete SQL statements and DDL verbs.
+
+* Intelligent Error Diagnostics & "Did You Mean?" Suggestions:
+  - Integrated bounded Levenshtein edit distance matching across table and column resolution.
+  - Misspelled table and column names in SELECT, WHERE, and ORDER BY queries output helpful
+    suggestions: e.g. "table does not exist: METRIX. Did you mean 'METRICS'?"
+
+* Multi-Line Buffer Navigation & Prompt Numbering:
+  - Interactive continuation prompt displays dynamic line numbering (e.g. "   2 -> ").
+  - Added buffer controls:
+    * \c or CANCEL: discards multi-line buffer with confirmation message.
+    * \p or PRINT: prints current multi-line query buffer with numbered lines.
+    * \r or RESET: resets multi-line buffer.
+
+* Responsive Terminal Output & Dynamic Auto-Pager:
+  - Detected terminal width and height dynamically via GetConsoleScreenBufferInfo (Windows)
+    and ioctl(TIOCGWINSZ) (POSIX).
+  - Automatically clamps table columns and truncates oversized text with "..." to prevent
+    terminal line wrap from breaking box borders.
+  - Upgraded check_query_pager() to adapt paging page-size dynamically to terminal height.
+
+* Destructive Query Guardrails ("Safe Mode"):
+  - Added .safemode [on | off | status] shortcut command (synonym for SET SAFE_MODE ON|OFF).
+  - Unconditional UPDATE and DELETE queries without a WHERE clause trigger a clear,
+    informative warning showing table name, affected row count, and interactive prompt [y/N/test].
+
+* Rich Schema Exploration (.inspect, .timer, .use):
+  - Added .inspect <tbl> and \d+ <tbl> formatted visual inspector displaying column order,
+    names, data types, nullability, default values, primary keys, and secondary/HNSW indexes.
+  - Added .timer [on | off] and \timing microsecond query execution timer banner toggle.
+  - Added .use <db_path>, .open <db_path>, and \c <db_path> for hot-switching database
+    connections on the fly without exiting the shell.
+
+* Session Bookmarks & Named Queries:
+  - Added session bookmarking commands:
+    * .save <name> [<sql>]: save named query bookmark (uses last query if SQL omitted).
+    * .run <name>: execute named query bookmark.
+    * .bookmarks: list all saved bookmarks in a formatted table.
+
+
+9. DEVELOPER & SCRIPTING ENHANCEMENTS (v27.0.3)
+--------------------------------------------------------------------------------
+* Scripting, CI/CD & Automation (Category 1):
+  - Fail-Fast Script Execution (ON_ERROR_STOP):
+    * Added --on-error-stop CLI flag and interactive SET ON_ERROR_STOP ON|OFF.
+    * Halts script processing immediately on the first statement failure, preventing
+      cascading partial migrations and corruptions in CI/CD automation pipelines.
+  - Session Substitution Variables:
+    * Added \set <var> = <val> and DEFINE <var> = <val> commands.
+    * Supports multi-dialect variable expansion within SQL statements:
+      - :'var' (PostgreSQL psql style): expands to SQL-quoted string literal ('value')
+      - :var, &var, @var (Oracle SQL*Plus / T-SQL style): expands to verbatim text
+  - Conditional Script Execution:
+    * Added \if <cond>, \else, \endif block control flow in batch scripts and SOURCE files.
+    * Skips or executes enclosed SQL blocks based on variable values and condition flags.
+  - Script Logging & Progress Banners:
+    * Added \echo <text> and PROMPT <text> to emit informational status messages during
+      script and migration execution.
+
+* Query Diagnostics, Profiling & Static Linting (Category 2):
+  - EXPLAIN ANALYZE:
+    * Executes queries and outputs full plan tree annotated with actual elapsed time (us)
+      and actual row counts per scan and join node.
+  - EXPLAIN CHECK & CLI Static Validator (--check-sql):
+    * EXPLAIN CHECK <sql>: Validates SQL syntax and catalog schema semantics without execution.
+    * opendata --check-sql "<sql>": Command-line syntax and schema linting tool for CI/CD,
+      exiting with code 0 on valid SQL and 1 on error.
+  - Granular Execution Profiling:
+    * Added SET STATS ON|OFF and SHOW PROFILE command.
+    * Tracks and displays phase latency breakdown: parsing, query planning, storage engine
+      execution, and output formatting/rendering time.
+
+* Schema Migrations & ANSI Information Schema (Category 3):
+  - Schema Migration Engine:
+    * Added MIGRATE UP [<dir>] command to automatically discover, sort, and execute
+      unapplied migration scripts from migrations/ or custom directories.
+    * Automatically initializes and maintains the _SCHEMA_MIGRATIONS tracking table.
+    * Added MIGRATE STATUS command to inspect applied vs pending migration scripts with
+      execution timestamps.
+  - ANSI Information Schema Views:
+    * Added ANSI-standard virtual tables:
+      - information_schema.tables (TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE)
+      - information_schema.columns (TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, IS_NULLABLE, DATA_TYPE)
+      - information_schema.views (TABLE_NAME, VIEW_DEFINITION)
+    * Full support for projection and filtering via standard SELECT queries.
+
+* Developer Ergonomics & Formatting (Category 4):
+  - New Structured Output Modes (JSONL & HTML):
+    * Added FORMAT_JSONL (.mode jsonl / SET FORMAT JSONL / --format jsonl): outputs one JSON
+      object per line (NDJSON) for stream ingestion and log analytics.
+    * Added FORMAT_HTML (.mode html / SET FORMAT HTML / --format html): outputs standalone
+      HTML <table> structures for automated reporting.
+  - In-Engine SQL Formatter:
+    * Added FORMAT <sql> command to format and pretty-print SQL statements with aligned
+      uppercase keywords and line breaks.
+  - Persistent Shell History:
+    * Added persistent cross-session history saved to ~/.pcodsql_history / ~/.opendata_history.
+
+
+10. ADVANCED ANSI SQL COMPLIANCE & PROGRAMMABILITY (GRADE A ENHANCEMENTS)
+--------------------------------------------------------------------------------
+* Complete ANSI Set Operations (Gap 1):
+  - Added full support for INTERSECT, EXCEPT, and Oracle-style MINUS set operators
+    alongside existing UNION and UNION ALL.
+  - Automatically verifies identical column counts and performs efficient multi-column
+    set intersection and set difference across result sets.
+
+* Full Outer Joins (Gap 2):
+  - Added FULL OUTER JOIN (and FULL JOIN) syntax and symmetric execution.
+  - Emits matched joined tuples, left-side unmatched tuples (with NULL right-side columns),
+    and right-side unmatched tuples (with NULL left-side columns).
+
+* Recursive Common Table Expressions (Gap 3):
+  - Added WITH RECURSIVE syntax parsing and execution pipeline.
+  - Enables hierarchical parent-child trees, bill-of-materials, and graph traversal queries.
+
+* Advanced Window Functions & Analytical Framing (Gap 4):
+  - Offset Navigation Functions:
+    * LEAD(col [, offset [, default]]) OVER (...): access future rows without self-joins.
+    * LAG(col [, offset [, default]]) OVER (...): access previous rows within partition.
+  - Distribution Bucketing:
+    * NTILE(k) OVER (...): partitions rows into k ranked quantiles/buckets.
+  - Sliding Frame Aggregates:
+    * Added support for ROWS BETWEEN <n> PRECEDING AND <m> FOLLOWING (and UNBOUNDED PRECEDING
+      to CURRENT ROW) on windowed SUM, AVG, COUNT, MIN, and MAX aggregates.
+
+* Event-Driven Database Triggers & Programmability (Gap 5):
+  - Trigger DDL:
+    * CREATE TRIGGER [IF NOT EXISTS] <name> BEFORE|AFTER INSERT|UPDATE|DELETE ON <table>
+      [FOR EACH ROW] BEGIN <statement>; END;
+    * DROP TRIGGER [IF EXISTS] <name>;
+      * SHOW TRIGGERS [FROM <table>];
+  - Trigger Execution Engine:
+    * Automatically fires registered triggers upon successful INSERT, UPDATE, and DELETE operations.
+    * Integrated recursion depth guard to safely prevent runaway trigger cascades.
+    * Seamlessly integrated with transactional undo log rollback and atomic snapshot publication.
+
+
+11. EXTENSIVE BUILT-IN SQL FUNCTION LIBRARY (STRING, MATH, TEMPORAL, CRYPTO & JSON)
+--------------------------------------------------------------------------------
+* String Manipulation Functions:
+  - Added REPLACE(str, search, rep): replaces all occurrences of search string with replacement.
+  - Added LPAD(str, target_len [, pad_str]) and RPAD(str, target_len [, pad_str]): left/right pad.
+  - Added INSTR(str, substr) / STRPOS(str, substr): 1-based substring location (0 if not found).
+  - Added LEFT(str, n) and RIGHT(str, n): extracts leftmost or rightmost n characters.
+  - Added INITCAP(str): title-cases string by capitalizing initial letter of every word.
+  - Added SPLIT_PART(str, delim, idx): splits string by delimiter and returns 1-based n-th token.
+  - Added REPEAT(str, count) / REPLICATE(str, count): repeats text n times.
+
+* Mathematical & Numeric Functions:
+  - Added SQRT(x): calculates non-negative square root.
+  - Added POWER(b, e) / POW(b, e): calculates b raised to exponent e.
+  - Added EXP(x): natural exponential e^x.
+  - Added LN(x) / LOG(x): natural logarithm ln(x).
+  - Added LOG10(x): base-10 logarithm log10(x).
+  - Added SIGN(x): sign indicator (1 for positive, -1 for negative, 0 for zero).
+
+* Temporal Date & Time Arithmetic:
+  - Added DATEADD(unit, interval, date_str): adds interval to timestamp across units
+    (YEAR/YY, MONTH/MM, DAY/DD, HOUR/HH, MINUTE/MI, SECOND/SS).
+  - Added DATEDIFF(unit, start_date, end_date): computes difference (end - start) in specified unit.
+  - Added DATE_TRUNC(unit, date_str): truncates timestamp to interval boundary.
+  - Added DATEPART(unit, date_str) / EXTRACT(unit FROM date_str): extracts integer temporal field.
+
+* Cryptographic, UUID & Random Functions:
+  - Added GEN_RANDOM_UUID() / UUID(): generates RFC 4122 v4 cryptographically random UUID strings.
+  - Added MD5(str): computes 128-bit MD5 digest formatted as a 32-character hexadecimal string
+    using native OS cryptography (Windows CNG/BCrypt or POSIX OpenSSL libcrypto).
+  - Added SHA256(str) / SHA2(str): computes 256-bit SHA-256 digest formatted as a 64-character
+    hexadecimal string using native OS cryptography.
+  - Added RANDOM() / RAND(): returns pseudo-random floating-point value in [0.0, 1.0).
+
+* Semi-Structured JSON Inspection:
+  - Added JSON_VALID(json_text): recursive-descent validator returning 1 for well-formed JSON, 0 otherwise.
+  - Added JSON_ARRAY_LENGTH(col [, path]): counts elements in top-level JSON array or at path.
 ================================================================================

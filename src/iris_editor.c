@@ -148,7 +148,10 @@ bool iris_load_text(IrisEditor* ed, const char* text) {
         if (len >= IRIS_LINE_CAP) len = IRIS_LINE_CAP - 1;
 
         char* line = (char*)malloc(len + 1);
-        if (!line) return false;
+        if (!line) {
+            iris_clear_lines(ed);
+            return false;
+        }
         memcpy(line, p, len);
         line[len] = '\0';
         ed->lines[ed->line_count++] = line;
@@ -651,6 +654,8 @@ bool iris_feed_key(IrisEditor* ed, int key) {
         if (key >= 32 && key <= 126) {
             char* cur = ed->lines[ed->cur_row];
             size_t len = strlen(cur);
+            if (ed->cur_col < 0) ed->cur_col = 0;
+            if (ed->cur_col > (int)len) ed->cur_col = (int)len;
             if (len + 1 < IRIS_LINE_CAP) {
                 char* next_buf = (char*)malloc(len + 2);
                 if (next_buf) {

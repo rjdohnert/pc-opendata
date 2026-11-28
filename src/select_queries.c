@@ -31,6 +31,14 @@ typedef enum {
     PROJ_ROW_NUMBER,
     PROJ_RANK,
     PROJ_DENSE_RANK,
+    PROJ_LEAD,
+    PROJ_LAG,
+    PROJ_NTILE,
+    PROJ_SUM_OVER,
+    PROJ_AVG_OVER,
+    PROJ_COUNT_OVER,
+    PROJ_MIN_OVER,
+    PROJ_MAX_OVER,
     PROJ_UPPER,
     PROJ_LOWER,
     PROJ_LENGTH,
@@ -46,8 +54,35 @@ typedef enum {
     PROJ_NVL,
     PROJ_NVL2,
     PROJ_IDENTITY,
+    PROJ_REPLACE,
+    PROJ_LPAD,
+    PROJ_RPAD,
+    PROJ_INSTR,
+    PROJ_LEFT,
+    PROJ_RIGHT,
+    PROJ_INITCAP,
+    PROJ_SPLIT_PART,
+    PROJ_REPEAT,
+    PROJ_SQRT,
+    PROJ_POWER,
+    PROJ_EXP,
+    PROJ_LN,
+    PROJ_LOG10,
+    PROJ_SIGN,
+    PROJ_RANDOM,
+    PROJ_UUID,
+    PROJ_MD5,
+    PROJ_SHA256,
+    PROJ_DATEADD,
+    PROJ_DATEDIFF,
+    PROJ_DATE_TRUNC,
+    PROJ_DATEPART,
+    PROJ_JSON_VALID,
+    PROJ_JSON_ARRAY_LENGTH,
     PROJ_CASE
 } ProjType;
+
+#define IS_SCALAR_FUNC(t) ((t) >= PROJ_UPPER && (t) <= PROJ_JSON_ARRAY_LENGTH)
 
 typedef struct {
     ColumnName raw_name;
@@ -97,6 +132,13 @@ typedef struct {
     int case_branch_count;
     Value case_else_val;
     bool case_has_else;
+
+    int nav_offset;
+    Value nav_default;
+    int ntile_buckets;
+    int frame_start_preceding;
+    int frame_end_following;
+    bool has_frame;
 } ProjItem;
 
 typedef struct {
@@ -167,7 +209,8 @@ typedef enum {
     JOIN_INNER,
     JOIN_LEFT,
     JOIN_FULL,
-    JOIN_CROSS
+    JOIN_CROSS,
+    JOIN_RIGHT
 } JoinType;
 
 typedef enum {
@@ -192,7 +235,23 @@ static void format_decimal_val(long double val, char* out, size_t out_cap) {
     }
 }
 
-static void evaluate_scalar_item(const ProjItem* item, const Value* src, const Value* src2, Value* out) {
+static bool parse_datetime_to_tm(const char* text, struct tm* tm_out) {
+    if (!text || !*text) return false;
+    memset(tm_out, 0, sizeof(*tm_out));
+    int y = 0, m = 0, d = 0, hr = 0, min = 0, sec = 0;
+    int count = sscanf(text, "%d-%d-%d %d:%d:%d", &y, &m, &d, &hr, &min, &sec);
+    if (count < 3) return false;
+    tm_out->tm_year = y - 1900;
+    tm_out->tm_mon = m - 1;
+    tm_out->tm_mday = d;
+    tm_out->tm_hour = hr;
+    tm_out->tm_min = min;
+    tm_out->tm_sec = sec;
+    tm_out->tm_isdst = -1;
+    return true;
+}
+
+static void evaluate_scalar_item(const ProjItem* item, const Value* src, const Value* src2, const Value* src3, Value* out) {
     memset(out, 0, sizeof(*out));
     switch (item->type) {
     case PROJ_UPPER: {
@@ -339,6 +398,422 @@ static void evaluate_scalar_item(const ProjItem* item, const Value* src, const V
         *out = *in;
         break;
     }
+    case PROJ_REPLACE: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        const char* s = in1->text;
+        const char* find = in2->text;
+        const char* rep = (in3 && !in3->is_null) ? in3->text : "";
+        size_t flen = strlen(find);
+        size_t rlen = strlen(rep);
+        if (flen == 0) {
+            snprintf(out->text, sizeof(out->text), "%s", s);
+            out->is_null = false;
+            break;
+        }
+        size_t oidx = 0;
+        while (*s && oidx + 1 < sizeof(out->text)) {
+            if (!strncmp(s, find, flen)) {
+                if (oidx + rlen >= sizeof(out->text)) break;
+                memcpy(out->text + oidx, rep, rlen);
+                oidx += rlen;
+                s += flen;
+            } else {
+                out->text[oidx++] = *s++;
+            }
+        }
+        out->text[oidx] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LPAD:
+    case PROJ_RPAD: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int target = atoi(in2->text);
+        if (target < 0) target = 0;
+        if (target >= (int)sizeof(out->text)) target = (int)sizeof(out->text) - 1;
+        const char* pad = (in3 && !in3->is_null && in3->text[0]) ? in3->text : " ";
+        size_t plen = strlen(pad);
+        size_t cur = strlen(in1->text);
+        if (cur >= (size_t)target) {
+            memcpy(out->text, in1->text, (size_t)target);
+            out->text[target] = '\0';
+        } else if (item->type == PROJ_LPAD) {
+            size_t pad_count = (size_t)target - cur;
+            for (size_t i = 0; i < pad_count; i++) {
+                out->text[i] = pad[i % plen];
+            }
+            memcpy(out->text + pad_count, in1->text, cur);
+            out->text[target] = '\0';
+        } else {
+            memcpy(out->text, in1->text, cur);
+            size_t pad_count = (size_t)target - cur;
+            for (size_t i = 0; i < pad_count; i++) {
+                out->text[cur + i] = pad[i % plen];
+            }
+            out->text[target] = '\0';
+        }
+        out->is_null = false;
+        break;
+    }
+    case PROJ_INSTR: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        if (!in2->text[0]) {
+            snprintf(out->text, sizeof(out->text), "1");
+            out->is_null = false;
+            break;
+        }
+        const char* pos = strstr(in1->text, in2->text);
+        long idx = pos ? (long)(pos - in1->text + 1) : 0L;
+        snprintf(out->text, sizeof(out->text), "%ld", idx);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LEFT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int n = atoi(in2->text);
+        size_t slen = strlen(in1->text);
+        if (n < 0) n = 0;
+        if ((size_t)n > slen) n = (int)slen;
+        if (n >= (int)sizeof(out->text)) n = (int)sizeof(out->text) - 1;
+        memcpy(out->text, in1->text, (size_t)n);
+        out->text[n] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_RIGHT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int n = atoi(in2->text);
+        size_t slen = strlen(in1->text);
+        if (n < 0) n = 0;
+        if ((size_t)n > slen) n = (int)slen;
+        if (n >= (int)sizeof(out->text)) n = (int)sizeof(out->text) - 1;
+        memcpy(out->text, in1->text + (slen - (size_t)n), (size_t)n);
+        out->text[n] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_INITCAP: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        size_t len = strlen(in1->text);
+        if (len >= sizeof(out->text)) len = sizeof(out->text) - 1;
+        bool cap_next = true;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)in1->text[i];
+            if (isalnum(ch)) {
+                out->text[i] = (char)(cap_next ? toupper(ch) : tolower(ch));
+                cap_next = false;
+            } else {
+                out->text[i] = (char)ch;
+                cap_next = true;
+            }
+        }
+        out->text[len] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_SPLIT_PART: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null || !in3 || in3->is_null) { out->is_null = true; return; }
+        int target = atoi(in3->text);
+        out->text[0] = '\0';
+        out->is_null = false;
+        if (target <= 0) break;
+        const char* s = in1->text;
+        const char* delim = in2->text;
+        size_t dlen = strlen(delim);
+        int cur_part = 1;
+        while (*s) {
+            const char* next = dlen > 0 ? strstr(s, delim) : NULL;
+            if (cur_part == target) {
+                size_t part_len = next ? (size_t)(next - s) : strlen(s);
+                if (part_len >= sizeof(out->text)) part_len = sizeof(out->text) - 1;
+                memcpy(out->text, s, part_len);
+                out->text[part_len] = '\0';
+                break;
+            }
+            if (!next) break;
+            s = next + dlen;
+            cur_part++;
+        }
+        break;
+    }
+    case PROJ_REPEAT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int count = atoi(in2->text);
+        out->text[0] = '\0';
+        out->is_null = false;
+        if (count <= 0) break;
+        size_t slen = strlen(in1->text);
+        size_t oidx = 0;
+        for (int c = 0; c < count && oidx + slen < sizeof(out->text); c++) {
+            memcpy(out->text + oidx, in1->text, slen);
+            oidx += slen;
+        }
+        out->text[oidx] = '\0';
+        break;
+    }
+    case PROJ_SQRT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        if (v < 0.0L) { out->is_null = true; return; }
+        format_decimal_val(sqrtl(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_POWER: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        long double b = strtold(in1->text, NULL);
+        long double e = strtold(in2->text, NULL);
+        format_decimal_val(powl(b, e), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_EXP: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        format_decimal_val(expl(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LN: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        if (v <= 0.0L) { out->is_null = true; return; }
+        format_decimal_val(logl(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LOG10: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        if (v <= 0.0L) { out->is_null = true; return; }
+        format_decimal_val(log10l(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_SIGN: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        snprintf(out->text, sizeof(out->text), "%d", v > 0.0L ? 1 : (v < 0.0L ? -1 : 0));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_RANDOM: {
+        double r = (double)rand() / ((double)RAND_MAX + 1.0);
+        snprintf(out->text, sizeof(out->text), "%.6f", r);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_UUID: {
+        generate_uuid_v4(out->text);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_MD5: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        compute_md5_hex(in1->text, strlen(in1->text), out->text);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_SHA256: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        compute_sha256_hex(in1->text, strlen(in1->text), out->text);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATEADD: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null || !in3 || in3->is_null) { out->is_null = true; return; }
+        struct tm tm_val;
+        if (!parse_datetime_to_tm(in3->text, &tm_val)) { out->is_null = true; return; }
+        int amount = atoi(in2->text);
+        char unit[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(unit); u++) {
+            unit[u] = (char)tolower((unsigned char)in1->text[u]);
+            unit[u + 1] = '\0';
+        }
+        if (!strcmp(unit, "day") || !strcmp(unit, "days") || !strcmp(unit, "d")) {
+            tm_val.tm_mday += amount;
+        } else if (!strcmp(unit, "week") || !strcmp(unit, "weeks") || !strcmp(unit, "w")) {
+            tm_val.tm_mday += amount * 7;
+        } else if (!strcmp(unit, "month") || !strcmp(unit, "months") || !strcmp(unit, "m")) {
+            tm_val.tm_mon += amount;
+        } else if (!strcmp(unit, "year") || !strcmp(unit, "years") || !strcmp(unit, "y")) {
+            tm_val.tm_year += amount;
+        } else if (!strcmp(unit, "hour") || !strcmp(unit, "hours") || !strcmp(unit, "h")) {
+            tm_val.tm_hour += amount;
+        } else if (!strcmp(unit, "minute") || !strcmp(unit, "minutes") || !strcmp(unit, "mi") || !strcmp(unit, "min")) {
+            tm_val.tm_min += amount;
+        } else if (!strcmp(unit, "second") || !strcmp(unit, "seconds") || !strcmp(unit, "s")) {
+            tm_val.tm_sec += amount;
+        } else {
+            out->is_null = true;
+            return;
+        }
+        mktime(&tm_val);
+        if (strlen(in3->text) == 10) {
+            strftime(out->text, sizeof(out->text), "%Y-%m-%d", &tm_val);
+        } else {
+            strftime(out->text, sizeof(out->text), "%Y-%m-%d %H:%M:%S", &tm_val);
+        }
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATEDIFF: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null || !in3 || in3->is_null) { out->is_null = true; return; }
+        struct tm tm1, tm2;
+        if (!parse_datetime_to_tm(in2->text, &tm1) || !parse_datetime_to_tm(in3->text, &tm2)) {
+            out->is_null = true; return;
+        }
+        time_t t1 = mktime(&tm1);
+        time_t t2 = mktime(&tm2);
+        char unit[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(unit); u++) {
+            unit[u] = (char)tolower((unsigned char)in1->text[u]);
+            unit[u + 1] = '\0';
+        }
+        long diff = 0;
+        if (!strcmp(unit, "day") || !strcmp(unit, "days") || !strcmp(unit, "d")) {
+            diff = (long)round(difftime(t2, t1) / 86400.0);
+        } else if (!strcmp(unit, "hour") || !strcmp(unit, "hours") || !strcmp(unit, "h")) {
+            diff = (long)round(difftime(t2, t1) / 3600.0);
+        } else if (!strcmp(unit, "minute") || !strcmp(unit, "minutes") || !strcmp(unit, "mi") || !strcmp(unit, "min")) {
+            diff = (long)round(difftime(t2, t1) / 60.0);
+        } else if (!strcmp(unit, "second") || !strcmp(unit, "seconds") || !strcmp(unit, "s")) {
+            diff = (long)round(difftime(t2, t1));
+        } else if (!strcmp(unit, "week") || !strcmp(unit, "weeks") || !strcmp(unit, "w")) {
+            diff = (long)round(difftime(t2, t1) / (86400.0 * 7.0));
+        } else if (!strcmp(unit, "month") || !strcmp(unit, "months") || !strcmp(unit, "m")) {
+            diff = (long)((tm2.tm_year - tm1.tm_year) * 12 + (tm2.tm_mon - tm1.tm_mon));
+        } else if (!strcmp(unit, "year") || !strcmp(unit, "years") || !strcmp(unit, "y")) {
+            diff = (long)(tm2.tm_year - tm1.tm_year);
+        } else {
+            out->is_null = true;
+            return;
+        }
+        snprintf(out->text, sizeof(out->text), "%ld", diff);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATE_TRUNC: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        struct tm tm_val;
+        if (!parse_datetime_to_tm(in2->text, &tm_val)) { out->is_null = true; return; }
+        char unit[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(unit); u++) {
+            unit[u] = (char)tolower((unsigned char)in1->text[u]);
+            unit[u + 1] = '\0';
+        }
+        if (!strcmp(unit, "year") || !strcmp(unit, "y")) {
+            tm_val.tm_mon = 0; tm_val.tm_mday = 1; tm_val.tm_hour = 0; tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "month") || !strcmp(unit, "m")) {
+            tm_val.tm_mday = 1; tm_val.tm_hour = 0; tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "day") || !strcmp(unit, "d")) {
+            tm_val.tm_hour = 0; tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "hour") || !strcmp(unit, "h")) {
+            tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "minute") || !strcmp(unit, "mi") || !strcmp(unit, "min")) {
+            tm_val.tm_sec = 0;
+        }
+        mktime(&tm_val);
+        strftime(out->text, sizeof(out->text), "%Y-%m-%d %H:%M:%S", &tm_val);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATEPART: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        struct tm tm_val;
+        if (!parse_datetime_to_tm(in2->text, &tm_val)) { out->is_null = true; return; }
+        mktime(&tm_val);
+        char field[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(field); u++) {
+            field[u] = (char)tolower((unsigned char)in1->text[u]);
+            field[u + 1] = '\0';
+        }
+        int res = 0;
+        if (!strcmp(field, "year") || !strcmp(field, "yyyy") || !strcmp(field, "y")) {
+            res = tm_val.tm_year + 1900;
+        } else if (!strcmp(field, "month") || !strcmp(field, "mm") || !strcmp(field, "m")) {
+            res = tm_val.tm_mon + 1;
+        } else if (!strcmp(field, "day") || !strcmp(field, "dd") || !strcmp(field, "d")) {
+            res = tm_val.tm_mday;
+        } else if (!strcmp(field, "hour") || !strcmp(field, "hh") || !strcmp(field, "h")) {
+            res = tm_val.tm_hour;
+        } else if (!strcmp(field, "minute") || !strcmp(field, "mi") || !strcmp(field, "min")) {
+            res = tm_val.tm_min;
+        } else if (!strcmp(field, "second") || !strcmp(field, "ss") || !strcmp(field, "s")) {
+            res = tm_val.tm_sec;
+        } else if (!strcmp(field, "dow") || !strcmp(field, "weekday")) {
+            res = tm_val.tm_wday;
+        } else {
+            out->is_null = true;
+            return;
+        }
+        snprintf(out->text, sizeof(out->text), "%d", res);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_JSON_VALID: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        snprintf(out->text, sizeof(out->text), "%d", is_valid_json_text(in1->text) ? 1 : 0);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_JSON_ARRAY_LENGTH: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        char val_buf[MAX_VAL_LEN];
+        const char* json_target = in1->text;
+        if (in2 && !in2->is_null && in2->text[0]) {
+            if (extract_json_value(in1->text, in2->text, val_buf, sizeof(val_buf))) {
+                json_target = val_buf;
+            } else {
+                out->is_null = true;
+                return;
+            }
+        }
+        int cnt = count_json_array_elements(json_target);
+        snprintf(out->text, sizeof(out->text), "%d", cnt);
+        out->is_null = false;
+        break;
+    }
     default:
         out->is_null = true;
         break;
@@ -477,25 +952,27 @@ static void emit_tuples(
                 if (*selected >= g_select_max_needed || *work_limit_reached) break;
             }
             free(candidate_rows);
-            return;
-        }
-        if (candidate_rows) free(candidate_rows);
-
-        for (int r0 = 0; r0 < t0->row_count; r0++) {
-            if (has_parts) {
-                int p = get_row_partition(t0, &t0->rows[r0]);
-                if (p < 0 || !(part_mask & (1u << (unsigned)p))) continue;
-            }
-            current_tuple[0] = r0;
-            emit_tuples(scope, joins, join_types, use_hash, join_indexes, left_cols, filter, 1, current_tuple, results, selected, pairs, work_limit_reached, right_matched);
+            candidate_rows = NULL;
             if (*selected >= g_select_max_needed || *work_limit_reached) return;
-    if (is_query_timed_out()) {
-        *work_limit_reached = true;
-        report_database_error("query canceled due to statement timeout (%u ms)", g_statement_timeout_ms);
-        return;
-    }
+        } else {
+            if (candidate_rows) free(candidate_rows);
+
+            for (int r0 = 0; r0 < t0->row_count; r0++) {
+                if (has_parts) {
+                    int p = get_row_partition(t0, &t0->rows[r0]);
+                    if (p < 0 || !(part_mask & (1u << (unsigned)p))) continue;
+                }
+                current_tuple[0] = r0;
+                emit_tuples(scope, joins, join_types, use_hash, join_indexes, left_cols, filter, 1, current_tuple, results, selected, pairs, work_limit_reached, right_matched);
+                if (*selected >= g_select_max_needed || *work_limit_reached) return;
+                if (is_query_timed_out()) {
+                    *work_limit_reached = true;
+                    report_database_error("query canceled due to statement timeout (%u ms)", g_statement_timeout_ms);
+                    return;
+                }
+            }
         }
-        if (scope->count > 1 && join_types[1] == JOIN_FULL && right_matched) {
+        if (scope->count > 1 && (join_types[1] == JOIN_FULL || join_types[1] == JOIN_RIGHT) && right_matched) {
             for (int r1 = 0; r1 < scope->tables[1]->row_count; r1++) {
                 if (!right_matched[r1]) {
                     current_tuple[0] = -1;
@@ -585,11 +1062,49 @@ static void emit_tuples(
     }
 }
 
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#endif
+
+static int get_terminal_width(void) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        int w = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        if (w > 20) return w;
+    }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) {
+        return ws.ws_col;
+    }
+#endif
+    return 80;
+}
+
+static int get_terminal_height(void) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        int h = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+        if (h > 5) return h;
+    }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 5) {
+        return ws.ws_row;
+    }
+#endif
+    return 25;
+}
+
 static bool check_query_pager(int printed, int total_remaining, int* lines_since_prompt) {
     if (!g_interactive_shell || !g_pager_enabled) return false;
-    if (total_remaining <= 25) return false;
+    int page_limit = get_terminal_height() - 3;
+    if (page_limit < 10) page_limit = 10;
+    if (total_remaining <= page_limit) return false;
     if (printed <= 0) return false;
-    if (*lines_since_prompt < 25) return false;
+    if (*lines_since_prompt < page_limit) return false;
 
     printf("-- More (%d remaining) [Enter: 1 row, Space: page, q: quit] --", total_remaining);
     fflush(stdout);
@@ -601,7 +1116,7 @@ static bool check_query_pager(int printed, int total_remaining, int* lines_since
         return true;
     }
     if (pk == SHELL_KEY_ENTER || pk == '\n') {
-        *lines_since_prompt = 24;
+        *lines_since_prompt = page_limit - 1;
     } else {
         *lines_since_prompt = 0;
     }
@@ -670,6 +1185,53 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
             else puts("}");
         }
         puts("]");
+    } else if (g_output_format == FORMAT_JSONL) {
+        int printed = 0;
+        for (int r = offset; r < total_rows && printed < limit; r++) {
+            putchar('{');
+            for (int c = 0; c < cap->col_count; c++) {
+                if (c > 0) fputs(", ", stdout);
+                printf("\"%s\": ", cap->col_names[c]);
+                if (cap->rows[r][c].is_null) {
+                    fputs("null", stdout);
+                } else {
+                    putchar('"');
+                    for (const char* cp = cap->rows[r][c].text; *cp; cp++) {
+                        if (*cp == '"') fputs("\\\"", stdout);
+                        else if (*cp == '\\') fputs("\\\\", stdout);
+                        else if (*cp == '\n') fputs("\\n", stdout);
+                        else if (*cp == '\r') fputs("\\r", stdout);
+                        else if (*cp == '\t') fputs("\\t", stdout);
+                        else putchar(*cp);
+                    }
+                    putchar('"');
+                }
+            }
+            puts("}");
+            printed++;
+        }
+    } else if (g_output_format == FORMAT_HTML) {
+        puts("<table>");
+        puts("  <thead>");
+        fputs("    <tr>", stdout);
+        for (int c = 0; c < cap->col_count; c++) {
+            printf("<th>%s</th>", cap->col_names[c]);
+        }
+        puts("</tr>");
+        puts("  </thead>");
+        puts("  <tbody>");
+        int printed = 0;
+        for (int r = offset; r < total_rows && printed < limit; r++) {
+            fputs("    <tr>", stdout);
+            for (int c = 0; c < cap->col_count; c++) {
+                if (cap->rows[r][c].is_null) fputs("<td><em>null</em></td>", stdout);
+                else printf("<td>%s</td>", cap->rows[r][c].text);
+            }
+            puts("</tr>");
+            printed++;
+        }
+        puts("  </tbody>");
+        puts("</table>");
     } else if (g_output_format == FORMAT_BOX || (g_interactive_shell && g_output_format == FORMAT_TABLE)) {
         int widths[MAX_COLUMNS];
         for (int c = 0; c < cap->col_count; c++) {
@@ -683,6 +1245,18 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
             }
             printed++;
         }
+        int term_w = get_terminal_width();
+        int total_w = 1;
+        for (int c = 0; c < cap->col_count; c++) {
+            total_w += widths[c] + 3;
+        }
+        if (g_interactive_shell && total_w > term_w && cap->col_count > 0) {
+            int max_col_w = (term_w - (cap->col_count * 3 + 1)) / cap->col_count;
+            if (max_col_w < 8) max_col_w = 8;
+            for (int c = 0; c < cap->col_count; c++) {
+                if (widths[c] > max_col_w) widths[c] = max_col_w;
+            }
+        }
         fputs("+", stdout);
         for (int c = 0; c < cap->col_count; c++) {
             for (int i = 0; i < widths[c] + 2; i++) fputc('-', stdout);
@@ -691,7 +1265,18 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
         fputc('\n', stdout);
         fputs("|", stdout);
         for (int c = 0; c < cap->col_count; c++) {
-            printf(" %-*s |", widths[c], cap->col_names[c]);
+            int nlen = (int)strlen(cap->col_names[c]);
+            if (nlen > widths[c]) {
+                char trunc_buf[256];
+                int copy_len = widths[c] - 3;
+                if (copy_len < 1) copy_len = 1;
+                if (copy_len > (int)sizeof(trunc_buf) - 4) copy_len = (int)sizeof(trunc_buf) - 4;
+                memcpy(trunc_buf, cap->col_names[c], (size_t)copy_len);
+                trunc_buf[copy_len] = '.'; trunc_buf[copy_len + 1] = '.'; trunc_buf[copy_len + 2] = '.'; trunc_buf[copy_len + 3] = '\0';
+                printf(" %-*s |", widths[c], trunc_buf);
+            } else {
+                printf(" %-*s |", widths[c], cap->col_names[c]);
+            }
         }
         fputc('\n', stdout);
         fputs("+", stdout);
@@ -707,7 +1292,18 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
             fputs("|", stdout);
             for (int c = 0; c < cap->col_count; c++) {
                 const char* txt = cap->rows[r][c].is_null ? g_null_str : cap->rows[r][c].text;
-                printf(" %-*s |", widths[c], txt);
+                int tlen = (int)strlen(txt);
+                if (tlen > widths[c]) {
+                    char trunc_buf[256];
+                    int copy_len = widths[c] - 3;
+                    if (copy_len < 1) copy_len = 1;
+                    if (copy_len > (int)sizeof(trunc_buf) - 4) copy_len = (int)sizeof(trunc_buf) - 4;
+                    memcpy(trunc_buf, txt, (size_t)copy_len);
+                    trunc_buf[copy_len] = '.'; trunc_buf[copy_len + 1] = '.'; trunc_buf[copy_len + 2] = '.'; trunc_buf[copy_len + 3] = '\0';
+                    printf(" %-*s |", widths[c], trunc_buf);
+                } else {
+                    printf(" %-*s |", widths[c], txt);
+                }
             }
             fputc('\n', stdout);
             printed++;
@@ -933,9 +1529,303 @@ static bool parse_window_over_clause(Parser* p, ProjItem* item) {
             if (consume_keyword(p, "DESC")) item->expr_op = 'D';
             else consume_keyword(p, "ASC");
         }
+        if (consume_keyword(p, "ROWS")) {
+            item->has_frame = true;
+            if (consume_keyword(p, "BETWEEN")) {
+                if (consume_keyword(p, "UNBOUNDED")) {
+                    consume_keyword(p, "PRECEDING");
+                    item->frame_start_preceding = -1;
+                } else if (consume_keyword(p, "CURRENT")) {
+                    consume_keyword(p, "ROW");
+                    item->frame_start_preceding = 0;
+                } else if (p->kind == TK_NUMBER) {
+                    item->frame_start_preceding = atoi(p->text);
+                    scan_next_token(p);
+                    consume_keyword(p, "PRECEDING");
+                }
+                consume_keyword(p, "AND");
+                if (consume_keyword(p, "UNBOUNDED")) {
+                    consume_keyword(p, "FOLLOWING");
+                    item->frame_end_following = -1;
+                } else if (consume_keyword(p, "CURRENT")) {
+                    consume_keyword(p, "ROW");
+                    item->frame_end_following = 0;
+                } else if (p->kind == TK_NUMBER) {
+                    item->frame_end_following = atoi(p->text);
+                    scan_next_token(p);
+                    consume_keyword(p, "FOLLOWING");
+                }
+            } else if (p->kind == TK_NUMBER) {
+                item->frame_start_preceding = atoi(p->text);
+                scan_next_token(p);
+                consume_keyword(p, "PRECEDING");
+                item->frame_end_following = 0;
+            } else if (consume_keyword(p, "UNBOUNDED")) {
+                consume_keyword(p, "PRECEDING");
+                item->frame_start_preceding = -1;
+                item->frame_end_following = 0;
+            }
+        }
         if (!consume_token(p, TK_RP)) return false;
     }
     return true;
+}
+
+static bool populate_pg_catalog_virtual_table(Table* v_tbl, const char* name, const Database* db) {
+    if (!v_tbl || !name) return false;
+    memset(v_tbl, 0, sizeof(*v_tbl));
+    snprintf(v_tbl->name, sizeof(v_tbl->name), "%s", name);
+    v_tbl->engine_type = ENGINE_MEMORY;
+
+    const char* base_name = strrchr(name, '.');
+    base_name = base_name ? base_name + 1 : name;
+
+    if (!strcmp(base_name, "PG_DATABASE") || !strcmp(base_name, "pg_database")) {
+        v_tbl->col_count = 4;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "DATNAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "ENCODING");
+        v_tbl->columns[1].type = TYPE_NUMBER; v_tbl->columns[1].size = 40;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "DATCOLLATE");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "DATCTYPE");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 64;
+
+        v_tbl->capacity = 1;
+        v_tbl->row_count = 1;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc(1, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        snprintf(v_tbl->rows[0].values[0].text, sizeof(v_tbl->rows[0].values[0].text), "%s",
+                 g_default_database[0] ? g_default_database : "opendata");
+        v_tbl->rows[0].values[0].is_null = false;
+        snprintf(v_tbl->rows[0].values[1].text, sizeof(v_tbl->rows[0].values[1].text), "6"); /* UTF8 */
+        v_tbl->rows[0].values[1].is_null = false;
+        snprintf(v_tbl->rows[0].values[2].text, sizeof(v_tbl->rows[0].values[2].text), "C");
+        v_tbl->rows[0].values[2].is_null = false;
+        snprintf(v_tbl->rows[0].values[3].text, sizeof(v_tbl->rows[0].values[3].text), "C");
+        v_tbl->rows[0].values[3].is_null = false;
+        return true;
+    } else if (!strcmp(base_name, "PG_TABLES") || !strcmp(base_name, "pg_tables") ||
+               !strcmp(base_name, "TABLES") || !strcmp(base_name, "tables") ||
+               !strcmp(name, "INFORMATION_SCHEMA.TABLES") || !strcmp(name, "information_schema.tables")) {
+        v_tbl->col_count = 6;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "SCHEMANAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "TABLENAME");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "TABLEOWNER");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "TABLE_NAME");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 64;
+        snprintf(v_tbl->columns[4].name, sizeof(v_tbl->columns[4].name), "TABLE_SCHEMA");
+        v_tbl->columns[4].type = TYPE_VARCHAR2; v_tbl->columns[4].size = 64;
+        snprintf(v_tbl->columns[5].name, sizeof(v_tbl->columns[5].name), "TABLE_CATALOG");
+        v_tbl->columns[5].type = TYPE_VARCHAR2; v_tbl->columns[5].size = 64;
+
+        int n = db ? db->table_count : 0;
+        v_tbl->capacity = n > 0 ? n : 1;
+        v_tbl->row_count = n;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        for (int i = 0; i < n; i++) {
+            snprintf(v_tbl->rows[i].values[0].text, sizeof(v_tbl->rows[i].values[0].text), "public");
+            v_tbl->rows[i].values[0].is_null = false;
+            snprintf(v_tbl->rows[i].values[1].text, sizeof(v_tbl->rows[i].values[1].text), "%s", db->tables[i].name);
+            v_tbl->rows[i].values[1].is_null = false;
+            snprintf(v_tbl->rows[i].values[2].text, sizeof(v_tbl->rows[i].values[2].text), "admin");
+            v_tbl->rows[i].values[2].is_null = false;
+            snprintf(v_tbl->rows[i].values[3].text, sizeof(v_tbl->rows[i].values[3].text), "%s", db->tables[i].name);
+            v_tbl->rows[i].values[3].is_null = false;
+            snprintf(v_tbl->rows[i].values[4].text, sizeof(v_tbl->rows[i].values[4].text), "public");
+            v_tbl->rows[i].values[4].is_null = false;
+            snprintf(v_tbl->rows[i].values[5].text, sizeof(v_tbl->rows[i].values[5].text), "opendata");
+            v_tbl->rows[i].values[5].is_null = false;
+        }
+        return true;
+    } else if (!strcmp(base_name, "PG_NAMESPACE") || !strcmp(base_name, "pg_namespace")) {
+        v_tbl->col_count = 2;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "NSPNAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "NSPOWNER");
+        v_tbl->columns[1].type = TYPE_NUMBER; v_tbl->columns[1].size = 40;
+
+        v_tbl->capacity = 3;
+        v_tbl->row_count = 3;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc(3, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        const char* nsps[] = {"public", "pg_catalog", "information_schema"};
+        for (int i = 0; i < 3; i++) {
+            snprintf(v_tbl->rows[i].values[0].text, sizeof(v_tbl->rows[i].values[0].text), "%s", nsps[i]);
+            v_tbl->rows[i].values[0].is_null = false;
+            snprintf(v_tbl->rows[i].values[1].text, sizeof(v_tbl->rows[i].values[1].text), "10");
+            v_tbl->rows[i].values[1].is_null = false;
+        }
+        return true;
+    } else if (!strcmp(base_name, "PG_CLASS") || !strcmp(base_name, "pg_class")) {
+        v_tbl->col_count = 3;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "RELNAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "RELKIND");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "RELNAMESPACE");
+        v_tbl->columns[2].type = TYPE_NUMBER; v_tbl->columns[2].size = 40;
+
+        int n = db ? db->table_count : 0;
+        v_tbl->capacity = n > 0 ? n : 1;
+        v_tbl->row_count = n;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        for (int i = 0; i < n; i++) {
+            snprintf(v_tbl->rows[i].values[0].text, sizeof(v_tbl->rows[i].values[0].text), "%s", db->tables[i].name);
+            v_tbl->rows[i].values[0].is_null = false;
+            snprintf(v_tbl->rows[i].values[1].text, sizeof(v_tbl->rows[i].values[1].text), "r");
+            v_tbl->rows[i].values[1].is_null = false;
+            snprintf(v_tbl->rows[i].values[2].text, sizeof(v_tbl->rows[i].values[2].text), "2200");
+            v_tbl->rows[i].values[2].is_null = false;
+        }
+        return true;
+    } else if (!strcmp(base_name, "COLUMNS") || !strcmp(base_name, "columns") ||
+               !strcmp(name, "INFORMATION_SCHEMA.COLUMNS") || !strcmp(name, "information_schema.columns")) {
+        v_tbl->col_count = 7;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "TABLE_CATALOG");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "TABLE_SCHEMA");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "TABLE_NAME");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "COLUMN_NAME");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 64;
+        snprintf(v_tbl->columns[4].name, sizeof(v_tbl->columns[4].name), "ORDINAL_POSITION");
+        v_tbl->columns[4].type = TYPE_NUMBER; v_tbl->columns[4].size = 40;
+        snprintf(v_tbl->columns[5].name, sizeof(v_tbl->columns[5].name), "IS_NULLABLE");
+        v_tbl->columns[5].type = TYPE_VARCHAR2; v_tbl->columns[5].size = 10;
+        snprintf(v_tbl->columns[6].name, sizeof(v_tbl->columns[6].name), "DATA_TYPE");
+        v_tbl->columns[6].type = TYPE_VARCHAR2; v_tbl->columns[6].size = 32;
+
+        int total_cols = 0;
+        int tcount = db ? db->table_count : 0;
+        for (int t = 0; t < tcount; t++) total_cols += db->tables[t].col_count;
+        v_tbl->capacity = total_cols > 0 ? total_cols : 1;
+        v_tbl->row_count = total_cols;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        int row_idx = 0;
+        for (int t = 0; t < tcount; t++) {
+            const Table* tbl = &db->tables[t];
+            for (int c = 0; c < tbl->col_count; c++) {
+                const ColumnDef* cd = &tbl->columns[c];
+                snprintf(v_tbl->rows[row_idx].values[0].text, sizeof(v_tbl->rows[0].values[0].text), "opendata");
+                snprintf(v_tbl->rows[row_idx].values[1].text, sizeof(v_tbl->rows[0].values[1].text), "public");
+                snprintf(v_tbl->rows[row_idx].values[2].text, sizeof(v_tbl->rows[0].values[2].text), "%s", tbl->name);
+                snprintf(v_tbl->rows[row_idx].values[3].text, sizeof(v_tbl->rows[0].values[3].text), "%s", cd->name);
+                snprintf(v_tbl->rows[row_idx].values[4].text, sizeof(v_tbl->rows[0].values[4].text), "%d", c + 1);
+                snprintf(v_tbl->rows[row_idx].values[5].text, sizeof(v_tbl->rows[0].values[5].text), "%s", cd->nullable ? "YES" : "NO");
+                const char* dt = (cd->type == TYPE_NUMBER) ? "numeric" : (cd->type == TYPE_DATE ? "timestamp" : (cd->type == TYPE_VECTOR ? "vector" : "character varying"));
+                snprintf(v_tbl->rows[row_idx].values[6].text, sizeof(v_tbl->rows[0].values[6].text), "%s", dt);
+                for (int ci = 0; ci < 7; ci++) v_tbl->rows[row_idx].values[ci].is_null = false;
+                row_idx++;
+            }
+        }
+        return true;
+    } else if (!strcmp(base_name, "VIEWS") || !strcmp(base_name, "views") ||
+               !strcmp(name, "INFORMATION_SCHEMA.VIEWS") || !strcmp(name, "information_schema.views")) {
+        v_tbl->col_count = 4;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "TABLE_CATALOG");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "TABLE_SCHEMA");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "TABLE_NAME");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "VIEW_DEFINITION");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 255;
+
+        int vcount = db ? db->view_count : 0;
+        v_tbl->capacity = vcount > 0 ? vcount : 1;
+        v_tbl->row_count = vcount;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        for (int v = 0; v < vcount; v++) {
+            snprintf(v_tbl->rows[v].values[0].text, sizeof(v_tbl->rows[0].values[0].text), "opendata");
+            snprintf(v_tbl->rows[v].values[1].text, sizeof(v_tbl->rows[0].values[1].text), "public");
+            snprintf(v_tbl->rows[v].values[2].text, sizeof(v_tbl->rows[0].values[2].text), "%s", db->views[v].name);
+            snprintf(v_tbl->rows[v].values[3].text, sizeof(v_tbl->rows[0].values[3].text), "%.250s", db->views[v].query);
+            for (int ci = 0; ci < 4; ci++) v_tbl->rows[v].values[ci].is_null = false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void free_pg_catalog_virtual_table(Table* v_tbl) {
+    if (v_tbl && v_tbl->storage) {
+        if (v_tbl->storage->rows) free(v_tbl->storage->rows);
+        free(v_tbl->storage);
+        v_tbl->storage = NULL;
+        v_tbl->rows = NULL;
+    }
+}
+
+static bool parse_func_arg(Parser* p, Value* lit, bool* has_lit, ColumnName* col, bool* has_col) {
+    if (consume_keyword(p, "NULL")) {
+        lit->is_null = true;
+        lit->text[0] = '\0';
+        *has_lit = true;
+        return true;
+    }
+    if (p->kind == TK_STRING || p->kind == TK_NUMBER) {
+        snprintf(lit->text, sizeof(lit->text), "%s", p->text);
+        lit->is_null = false;
+        *has_lit = true;
+        scan_next_token(p);
+        return true;
+    }
+    if (p->kind == TK_MINUS) {
+        scan_next_token(p);
+        if (p->kind == TK_NUMBER) {
+            snprintf(lit->text, sizeof(lit->text), "-%s", p->text);
+            lit->is_null = false;
+            *has_lit = true;
+            scan_next_token(p);
+            return true;
+        }
+        return false;
+    }
+    if (col && parse_column_reference(p, col)) {
+        if (has_col) *has_col = true;
+        return true;
+    }
+    if (p->kind == TK_ID) {
+        snprintf(lit->text, sizeof(lit->text), "%s", p->text);
+        lit->is_null = false;
+        *has_lit = true;
+        scan_next_token(p);
+        return true;
+    }
+    return false;
 }
 
 static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_capture, int* out_limit, int* out_offset) {
@@ -951,6 +1841,10 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     bool use_hash[MAX_SCOPE_TABLES] = {false};
     Scope scope;
     memset(&scope, 0, sizeof(scope));
+    Table* v_table = NULL;
+    bool is_v_table = false;
+    int temp_tables[MAX_SCOPE_TABLES * 2] = {0};
+    int temp_table_count = 0;
 
     if (!proj_items || !filter) {
         report_database_error("out of memory for select query");
@@ -988,12 +1882,43 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     if (!parse_column_reference(p, &item->raw_name)) goto cleanup;
                 }
                 if (!consume_token(p, TK_RP)) goto cleanup;
+                if (token_is_keyword(p, "OVER")) {
+                    item->type = PROJ_COUNT_OVER;
+                    item->is_window = true;
+                    item->data_type = TYPE_NUMBER;
+                    item->has_binding2 = true;
+                    item->raw_name2 = item->raw_name;
+                    if (!parse_window_over_clause(p, item)) goto cleanup;
+                    snprintf(item->display_name, sizeof(item->display_name), "COUNT(%s)", item->raw_name.column[0] ? item->raw_name.column : "*");
+                } else {
+                    has_agg = true;
+                }
             } else if (consume_keyword(p, "SUM")) {
-                has_agg = true; item->type = PROJ_SUM;
                 if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name) || !consume_token(p, TK_RP)) goto cleanup;
+                if (token_is_keyword(p, "OVER")) {
+                    item->type = PROJ_SUM_OVER;
+                    item->is_window = true;
+                    item->data_type = TYPE_NUMBER;
+                    item->has_binding2 = true;
+                    item->raw_name2 = item->raw_name;
+                    if (!parse_window_over_clause(p, item)) goto cleanup;
+                    snprintf(item->display_name, sizeof(item->display_name), "SUM(%s)", item->raw_name.column);
+                } else {
+                    has_agg = true; item->type = PROJ_SUM;
+                }
             } else if (consume_keyword(p, "AVG")) {
-                has_agg = true; item->type = PROJ_AVG;
                 if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name) || !consume_token(p, TK_RP)) goto cleanup;
+                if (token_is_keyword(p, "OVER")) {
+                    item->type = PROJ_AVG_OVER;
+                    item->is_window = true;
+                    item->data_type = TYPE_NUMBER;
+                    item->has_binding2 = true;
+                    item->raw_name2 = item->raw_name;
+                    if (!parse_window_over_clause(p, item)) goto cleanup;
+                    snprintf(item->display_name, sizeof(item->display_name), "AVG(%s)", item->raw_name.column);
+                } else {
+                    has_agg = true; item->type = PROJ_AVG;
+                }
             } else if (consume_keyword(p, "MIN")) {
                 has_agg = true; item->type = PROJ_MIN;
                 if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name) || !consume_token(p, TK_RP)) goto cleanup;
@@ -1028,6 +1953,61 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 if (!consume_token(p, TK_LP) || !consume_token(p, TK_RP)) goto cleanup;
                 if (!parse_window_over_clause(p, item)) goto cleanup;
                 snprintf(item->display_name, sizeof(item->display_name), "DENSE_RANK()");
+            } else if (consume_keyword(p, "LEAD")) {
+                item->type = PROJ_LEAD;
+                item->is_window = true;
+                item->nav_offset = 1;
+                item->nav_default.is_null = true;
+                if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name2)) goto cleanup;
+                item->has_binding2 = true;
+                if (consume_token(p, TK_COMMA)) {
+                    if (p->kind == TK_NUMBER) {
+                        item->nav_offset = atoi(p->text);
+                        scan_next_token(p);
+                    }
+                    if (consume_token(p, TK_COMMA)) {
+                        snprintf(item->nav_default.text, sizeof(item->nav_default.text), "%s", p->text);
+                        item->nav_default.is_null = false;
+                        scan_next_token(p);
+                    }
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+                if (!parse_window_over_clause(p, item)) goto cleanup;
+                snprintf(item->display_name, sizeof(item->display_name), "LEAD(%s)", item->raw_name2.column);
+            } else if (consume_keyword(p, "LAG")) {
+                item->type = PROJ_LAG;
+                item->is_window = true;
+                item->nav_offset = 1;
+                item->nav_default.is_null = true;
+                if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name2)) goto cleanup;
+                item->has_binding2 = true;
+                if (consume_token(p, TK_COMMA)) {
+                    if (p->kind == TK_NUMBER) {
+                        item->nav_offset = atoi(p->text);
+                        scan_next_token(p);
+                    }
+                    if (consume_token(p, TK_COMMA)) {
+                        snprintf(item->nav_default.text, sizeof(item->nav_default.text), "%s", p->text);
+                        item->nav_default.is_null = false;
+                        scan_next_token(p);
+                    }
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+                if (!parse_window_over_clause(p, item)) goto cleanup;
+                snprintf(item->display_name, sizeof(item->display_name), "LAG(%s)", item->raw_name2.column);
+            } else if (consume_keyword(p, "NTILE")) {
+                item->type = PROJ_NTILE;
+                item->is_window = true;
+                item->data_type = TYPE_NUMBER;
+                item->ntile_buckets = 1;
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (p->kind == TK_NUMBER) {
+                    item->ntile_buckets = atoi(p->text);
+                    scan_next_token(p);
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+                if (!parse_window_over_clause(p, item)) goto cleanup;
+                snprintf(item->display_name, sizeof(item->display_name), "NTILE(%d)", item->ntile_buckets);
             } else if (consume_keyword(p, "ROWNUM")) {
                 item->type = PROJ_ROW_NUMBER;
                 item->is_window = true;
@@ -1047,6 +2027,45 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 item->has_literal1 = true;
                 item->data_type = TYPE_DATE;
                 snprintf(item->display_name, sizeof(item->display_name), "GETDATE()");
+            } else if (consume_keyword(p, "CURRENT_TIMESTAMP")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                time_t now = time(NULL); struct tm tm_val;
+#ifdef _WIN32
+                localtime_s(&tm_val, &now);
+#else
+                localtime_r(&now, &tm_val);
+#endif
+                strftime(item->literal1.text, sizeof(item->literal1.text), "%Y-%m-%d %H:%M:%S", &tm_val);
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_DATE;
+                snprintf(item->display_name, sizeof(item->display_name), "CURRENT_TIMESTAMP");
+            } else if (consume_keyword(p, "VERSION")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                snprintf(item->literal1.text, sizeof(item->literal1.text), "%s", SERVER_VERSION);
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_VARCHAR2;
+                snprintf(item->display_name, sizeof(item->display_name), "version()");
+            } else if (consume_keyword(p, "CURRENT_SCHEMA")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                snprintf(item->literal1.text, sizeof(item->literal1.text), "public");
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_VARCHAR2;
+                snprintf(item->display_name, sizeof(item->display_name), "current_schema()");
+            } else if (consume_keyword(p, "CURRENT_DATABASE")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                snprintf(item->literal1.text, sizeof(item->literal1.text), "%s",
+                         g_default_database[0] ? g_default_database : "opendata");
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_VARCHAR2;
+                snprintf(item->display_name, sizeof(item->display_name), "current_database()");
             } else if (consume_keyword(p, "CAST")) {
                 item->type = PROJ_IDENTITY;
                 if (!consume_token(p, TK_LP)) goto cleanup;
@@ -1298,6 +2317,208 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     goto cleanup;
                 }
                 if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "REPLACE")) {
+                item->type = PROJ_REPLACE;
+                snprintf(item->display_name, sizeof(item->display_name), "REPLACE");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LPAD")) {
+                item->type = PROJ_LPAD;
+                snprintf(item->display_name, sizeof(item->display_name), "LPAD");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (consume_token(p, TK_COMMA)) {
+                    if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "RPAD")) {
+                item->type = PROJ_RPAD;
+                snprintf(item->display_name, sizeof(item->display_name), "RPAD");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (consume_token(p, TK_COMMA)) {
+                    if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "INSTR") || consume_keyword(p, "STRPOS")) {
+                item->type = PROJ_INSTR;
+                snprintf(item->display_name, sizeof(item->display_name), "INSTR");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LEFT")) {
+                item->type = PROJ_LEFT;
+                snprintf(item->display_name, sizeof(item->display_name), "LEFT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "RIGHT")) {
+                item->type = PROJ_RIGHT;
+                snprintf(item->display_name, sizeof(item->display_name), "RIGHT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "INITCAP")) {
+                item->type = PROJ_INITCAP;
+                snprintf(item->display_name, sizeof(item->display_name), "INITCAP");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SPLIT_PART")) {
+                item->type = PROJ_SPLIT_PART;
+                snprintf(item->display_name, sizeof(item->display_name), "SPLIT_PART");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "REPEAT") || consume_keyword(p, "REPLICATE")) {
+                item->type = PROJ_REPEAT;
+                snprintf(item->display_name, sizeof(item->display_name), "REPEAT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SQRT")) {
+                item->type = PROJ_SQRT;
+                snprintf(item->display_name, sizeof(item->display_name), "SQRT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "POWER") || consume_keyword(p, "POW")) {
+                item->type = PROJ_POWER;
+                snprintf(item->display_name, sizeof(item->display_name), "POWER");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "EXP")) {
+                item->type = PROJ_EXP;
+                snprintf(item->display_name, sizeof(item->display_name), "EXP");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LN") || consume_keyword(p, "LOG")) {
+                item->type = PROJ_LN;
+                snprintf(item->display_name, sizeof(item->display_name), "LN");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LOG10")) {
+                item->type = PROJ_LOG10;
+                snprintf(item->display_name, sizeof(item->display_name), "LOG10");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SIGN")) {
+                item->type = PROJ_SIGN;
+                snprintf(item->display_name, sizeof(item->display_name), "SIGN");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "RANDOM") || consume_keyword(p, "RAND")) {
+                item->type = PROJ_RANDOM;
+                snprintf(item->display_name, sizeof(item->display_name), "RANDOM()");
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+            } else if (consume_keyword(p, "GEN_RANDOM_UUID") || consume_keyword(p, "UUID")) {
+                item->type = PROJ_UUID;
+                snprintf(item->display_name, sizeof(item->display_name), "UUID()");
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+            } else if (consume_keyword(p, "MD5")) {
+                item->type = PROJ_MD5;
+                snprintf(item->display_name, sizeof(item->display_name), "MD5");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SHA256") || consume_keyword(p, "SHA2")) {
+                item->type = PROJ_SHA256;
+                snprintf(item->display_name, sizeof(item->display_name), "SHA256");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATEADD")) {
+                item->type = PROJ_DATEADD;
+                snprintf(item->display_name, sizeof(item->display_name), "DATEADD");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATEDIFF")) {
+                item->type = PROJ_DATEDIFF;
+                snprintf(item->display_name, sizeof(item->display_name), "DATEDIFF");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATE_TRUNC")) {
+                item->type = PROJ_DATE_TRUNC;
+                snprintf(item->display_name, sizeof(item->display_name), "DATE_TRUNC");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATEPART") || consume_keyword(p, "DATE_PART")) {
+                item->type = PROJ_DATEPART;
+                snprintf(item->display_name, sizeof(item->display_name), "DATEPART");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "EXTRACT")) {
+                item->type = PROJ_DATEPART;
+                snprintf(item->display_name, sizeof(item->display_name), "EXTRACT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (p->kind == TK_ID || p->kind == TK_STRING) {
+                    snprintf(item->literal1.text, sizeof(item->literal1.text), "%s", p->text);
+                    item->literal1.is_null = false;
+                    item->has_literal1 = true;
+                    scan_next_token(p);
+                } else goto cleanup;
+                if (!consume_keyword(p, "FROM")) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "JSON_VALID")) {
+                item->type = PROJ_JSON_VALID;
+                snprintf(item->display_name, sizeof(item->display_name), "JSON_VALID");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "JSON_ARRAY_LENGTH") || consume_keyword(p, "JSON_ARRAY_COUNT")) {
+                item->type = PROJ_JSON_ARRAY_LENGTH;
+                snprintf(item->display_name, sizeof(item->display_name), "JSON_ARRAY_LENGTH");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (consume_token(p, TK_COMMA)) {
+                    if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
             } else if (consume_keyword(p, "CASE")) {
                 item->type = PROJ_CASE;
                 while (consume_keyword(p, "WHEN")) {
@@ -1447,31 +2668,94 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     if (!has_from) {
         snprintf(table_name, sizeof(table_name), "DUAL");
     } else {
-        if (!parse_identifier(p, table_name)) goto cleanup;
-        if (consume_token(p, TK_DOT)) {
-            char subname[MAX_NAME_LEN];
-            if (!parse_identifier(p, subname)) goto cleanup;
-            int tidx = find_table_index(g_db, subname);
-            if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", subname);
-            else {
-                char fq[MAX_NAME_LEN];
-                snprintf(fq, sizeof(fq), "%s.%s", table_name, subname);
-                tidx = find_table_index(g_db, fq);
-                if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", fq);
-                else snprintf(table_name, sizeof(table_name), "%s", subname);
+        if (consume_token(p, TK_LP)) {
+            if (!consume_keyword(p, "SELECT") && !consume_keyword(p, "WITH")) goto cleanup;
+            QueryResultCapture dt_capture = {0};
+            dt_capture.silent = true;
+            QueryResultCapture* prev_cap = g_result_capture;
+            g_result_capture = &dt_capture;
+            bool dt_ok = execute_select_query(p);
+            g_result_capture = prev_cap;
+            if (!dt_ok || !consume_token(p, TK_RP)) {
+                free(dt_capture.rows);
+                goto cleanup;
             }
-        }
-        if (consume_keyword(p, "AS")) {
-            if (!parse_identifier(p, table_alias)) goto cleanup;
-        } else if (p->kind == TK_ID && !token_is_keyword(p, "WHERE") && !token_is_keyword(p, "LEFT") &&
-                   !token_is_keyword(p, "FULL") && !token_is_keyword(p, "CROSS") &&
-                   !token_is_keyword(p, "INNER") && !token_is_keyword(p, "JOIN") && !token_is_keyword(p, "GROUP") &&
-                   !token_is_keyword(p, "HAVING") && !token_is_keyword(p, "ORDER") &&
-                   !token_is_keyword(p, "LIMIT") && !token_is_keyword(p, "OFFSET") &&
-                   !token_is_keyword(p, "FOR") &&
-                   !token_is_keyword(p, "UNION") && !token_is_keyword(p, "INTERSECT") &&
-                   !token_is_keyword(p, "MINUS") && !token_is_keyword(p, "EXCEPT")) {
-            if (!parse_identifier(p, table_alias)) goto cleanup;
+            consume_keyword(p, "AS");
+            if (!parse_identifier(p, table_alias)) {
+                free(dt_capture.rows);
+                goto cleanup;
+            }
+            snprintf(table_name, sizeof(table_name), "%s", table_alias);
+            Table* dt_t = calloc(1, sizeof(*dt_t));
+            if (!dt_t) { free(dt_capture.rows); goto cleanup; }
+            snprintf(dt_t->name, sizeof(dt_t->name), "%s", table_alias);
+            dt_t->col_count = dt_capture.col_count;
+            for (int c = 0; c < dt_capture.col_count; c++) {
+                snprintf(dt_t->columns[c].name, sizeof(dt_t->columns[c].name), "%s", dt_capture.col_names[c]);
+                dt_t->columns[c].type = TYPE_VARCHAR2;
+                dt_t->columns[c].size = 255;
+                dt_t->columns[c].nullable = true;
+            }
+            if (g_db->table_count >= MAX_TABLES || temp_table_count >= (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("database table capacity reached for derived table");
+                goto cleanup;
+            }
+            if (!allocate_table_storage(dt_t, dt_capture.row_count > 0 ? dt_capture.row_count : 16)) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("failed to allocate memory for derived table");
+                goto cleanup;
+            }
+            for (int r = 0; r < dt_capture.row_count; r++) {
+                dt_t->rows[r] = (Row){0};
+                for (int c = 0; c < dt_capture.col_count; c++) dt_t->rows[r].values[c] = dt_capture.rows[r][c];
+            }
+            dt_t->row_count = dt_capture.row_count;
+            free(dt_capture.rows);
+            g_db->tables[g_db->table_count++] = *dt_t;
+            free(dt_t);
+            temp_tables[temp_table_count++] = g_db->table_count - 1;
+        } else {
+            if (!parse_identifier(p, table_name)) goto cleanup;
+            if (consume_token(p, TK_DOT)) {
+                char subname[MAX_NAME_LEN];
+                if (!parse_identifier(p, subname)) goto cleanup;
+                int tidx = find_table_index(g_db, subname);
+                if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", subname);
+                else {
+                    char fq[MAX_NAME_LEN];
+                    snprintf(fq, sizeof(fq), "%s.%s", table_name, subname);
+                    tidx = find_table_index(g_db, fq);
+                    if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", fq);
+                    else if (!strcmp(table_name, "INFORMATION_SCHEMA") || !strcmp(table_name, "PG_CATALOG"))
+                        snprintf(table_name, sizeof(table_name), "%s", fq);
+                    else snprintf(table_name, sizeof(table_name), "%s", subname);
+                }
+            }
+            if (find_table_index(g_db, table_name) < 0) {
+                int v_idx = find_view_index(g_db, table_name);
+                if (v_idx >= 0) {
+                    Table* vt = materialize_view_as_table(g_db, &g_db->views[v_idx]);
+                    if (vt && temp_table_count < (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                        temp_tables[temp_table_count++] = g_db->table_count - 1;
+                    }
+                }
+            }
+            if (consume_keyword(p, "AS")) {
+                if (!parse_identifier(p, table_alias)) goto cleanup;
+            } else if (p->kind == TK_ID && !token_is_keyword(p, "WHERE") && !token_is_keyword(p, "LEFT") &&
+                       !token_is_keyword(p, "FULL") && !token_is_keyword(p, "CROSS") &&
+                       !token_is_keyword(p, "RIGHT") &&
+                       !token_is_keyword(p, "INNER") && !token_is_keyword(p, "JOIN") && !token_is_keyword(p, "GROUP") &&
+                       !token_is_keyword(p, "HAVING") && !token_is_keyword(p, "ORDER") &&
+                       !token_is_keyword(p, "LIMIT") && !token_is_keyword(p, "OFFSET") &&
+                       !token_is_keyword(p, "FOR") &&
+                       !token_is_keyword(p, "UNION") && !token_is_keyword(p, "INTERSECT") &&
+                       !token_is_keyword(p, "MINUS") && !token_is_keyword(p, "EXCEPT")) {
+                if (!parse_identifier(p, table_alias)) goto cleanup;
+            }
         }
     }
 
@@ -1541,10 +2825,10 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                      proj_items[c].alias[0] ? proj_items[c].alias :
                      (proj_items[c].display_name[0] ? proj_items[c].display_name : proj_items[c].raw_name.column));
             Value dummy_null = { .is_null = true, .text = "" };
-            if (proj_items[c].has_literal1) {
+            if (IS_SCALAR_FUNC(proj_items[c].type)) {
+                evaluate_scalar_item(&proj_items[c], &dummy_null, &dummy_null, &dummy_null, &out_capture->rows[0][c]);
+            } else if (proj_items[c].has_literal1) {
                 out_capture->rows[0][c] = proj_items[c].literal1;
-            } else if (proj_items[c].type >= PROJ_UPPER && proj_items[c].type <= PROJ_IDENTITY) {
-                evaluate_scalar_item(&proj_items[c], &dummy_null, &dummy_null, &out_capture->rows[0][c]);
             } else {
                 out_capture->rows[0][c] = dummy_null;
             }
@@ -1554,13 +2838,24 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     }
 
     int init_tbl = find_table_index(g_db, table_name);
-    if (init_tbl < 0) { report_database_error("table does not exist: %s", table_name); goto cleanup; }
-    if (!user_has_table_privilege(g_db, g_network_user, table_name, PRIV_SELECT)) {
-        report_database_error("permission denied: SELECT on %s. Ask an administrator to GRANT SELECT ON %s TO '<user>';",
-                              table_name, table_name);
-        goto cleanup;
+    if (init_tbl < 0) {
+        v_table = calloc(1, sizeof(Table));
+        if (v_table && populate_pg_catalog_virtual_table(v_table, table_name, g_db ? g_db : g_committed)) {
+            scope.tables[0] = v_table;
+            is_v_table = true;
+        } else {
+            if (v_table) { free(v_table); v_table = NULL; }
+            report_table_not_found(g_db, table_name);
+            goto cleanup;
+        }
+    } else {
+        if (!user_has_table_privilege(g_db, g_network_user, table_name, PRIV_SELECT)) {
+            report_database_error("permission denied: SELECT on %s. Ask an administrator to GRANT SELECT ON %s TO '<user>';",
+                                  table_name, table_name);
+            goto cleanup;
+        }
+        scope.tables[0] = &g_db->tables[init_tbl];
     }
-    scope.tables[0] = &g_db->tables[init_tbl];
     if (table_alias[0]) snprintf(scope.aliases[0], sizeof(scope.aliases[0]), "%s", table_alias);
     scope.count = 1;
 
@@ -1582,6 +2877,10 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
             consume_keyword(p, "OUTER");
             if (!consume_keyword(p, "JOIN")) goto cleanup;
             jt = JOIN_LEFT;
+        } else if (consume_keyword(p, "RIGHT")) {
+            consume_keyword(p, "OUTER");
+            if (!consume_keyword(p, "JOIN")) goto cleanup;
+            jt = JOIN_RIGHT;
         } else if (consume_keyword(p, "INNER")) {
             if (!consume_keyword(p, "JOIN")) goto cleanup;
             jt = JOIN_INNER;
@@ -1591,17 +2890,99 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
             break;
         }
 
-        Table* right = resolve_statement_table(p, g_db);
-        if (!right) goto cleanup;
-        if (!user_has_table_privilege(g_db, g_network_user, right->name, PRIV_SELECT)) {
-            report_database_error("permission denied: SELECT on %s", right->name);
-            goto cleanup;
-        }
+        Table* right = NULL;
         char join_alias[MAX_NAME_LEN] = {0};
-        if (consume_keyword(p, "AS")) {
-            if (!parse_identifier(p, join_alias)) goto cleanup;
-        } else if (p->kind == TK_ID && !token_is_keyword(p, "ON") && jt != JOIN_CROSS) {
-            if (!parse_identifier(p, join_alias)) goto cleanup;
+        if (consume_token(p, TK_LP)) {
+            if (!consume_keyword(p, "SELECT") && !consume_keyword(p, "WITH")) goto cleanup;
+            QueryResultCapture dt_capture = {0};
+            dt_capture.silent = true;
+            QueryResultCapture* prev_cap = g_result_capture;
+            g_result_capture = &dt_capture;
+            bool dt_ok = execute_select_query(p);
+            g_result_capture = prev_cap;
+            if (!dt_ok || !consume_token(p, TK_RP)) {
+                free(dt_capture.rows);
+                goto cleanup;
+            }
+            consume_keyword(p, "AS");
+            if (!parse_identifier(p, join_alias)) {
+                free(dt_capture.rows);
+                goto cleanup;
+            }
+            Table* dt_t = calloc(1, sizeof(*dt_t));
+            if (!dt_t) { free(dt_capture.rows); goto cleanup; }
+            snprintf(dt_t->name, sizeof(dt_t->name), "%s", join_alias);
+            dt_t->col_count = dt_capture.col_count;
+            for (int c = 0; c < dt_capture.col_count; c++) {
+                snprintf(dt_t->columns[c].name, sizeof(dt_t->columns[c].name), "%s", dt_capture.col_names[c]);
+                dt_t->columns[c].type = TYPE_VARCHAR2;
+                dt_t->columns[c].size = 255;
+                dt_t->columns[c].nullable = true;
+            }
+            if (g_db->table_count >= MAX_TABLES || temp_table_count >= (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("database table capacity reached for derived table");
+                goto cleanup;
+            }
+            if (!allocate_table_storage(dt_t, dt_capture.row_count > 0 ? dt_capture.row_count : 16)) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("failed to allocate memory for derived table");
+                goto cleanup;
+            }
+            for (int r = 0; r < dt_capture.row_count; r++) {
+                dt_t->rows[r] = (Row){0};
+                for (int c = 0; c < dt_capture.col_count; c++) dt_t->rows[r].values[c] = dt_capture.rows[r][c];
+            }
+            dt_t->row_count = dt_capture.row_count;
+            free(dt_capture.rows);
+            g_db->tables[g_db->table_count++] = *dt_t;
+            free(dt_t);
+            right = &g_db->tables[g_db->table_count - 1];
+            temp_tables[temp_table_count++] = g_db->table_count - 1;
+        } else {
+            char join_tbl_name[MAX_NAME_LEN];
+            if (!parse_identifier(p, join_tbl_name)) goto cleanup;
+            if (consume_token(p, TK_DOT)) {
+                char subname[MAX_NAME_LEN];
+                if (!parse_identifier(p, subname)) goto cleanup;
+                int tidx = find_table_index(g_db, subname);
+                if (tidx >= 0) snprintf(join_tbl_name, sizeof(join_tbl_name), "%s", subname);
+                else {
+                    char fq[MAX_NAME_LEN];
+                    snprintf(fq, sizeof(fq), "%s.%s", join_tbl_name, subname);
+                    tidx = find_table_index(g_db, fq);
+                    if (tidx >= 0) snprintf(join_tbl_name, sizeof(join_tbl_name), "%s", fq);
+                    else snprintf(join_tbl_name, sizeof(join_tbl_name), "%s", subname);
+                }
+            }
+            int tidx = find_table_index(g_db, join_tbl_name);
+            if (tidx < 0) {
+                int v_idx = find_view_index(g_db, join_tbl_name);
+                if (v_idx >= 0) {
+                    Table* vt = materialize_view_as_table(g_db, &g_db->views[v_idx]);
+                    if (vt && temp_table_count < (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                        temp_tables[temp_table_count++] = g_db->table_count - 1;
+                        right = vt;
+                    }
+                }
+            } else {
+                right = &g_db->tables[tidx];
+            }
+            if (!right) {
+                report_table_not_found(g_db, join_tbl_name);
+                goto cleanup;
+            }
+            if (!user_has_table_privilege(g_db, g_network_user, right->name, PRIV_SELECT)) {
+                report_database_error("permission denied: SELECT on %s", right->name);
+                goto cleanup;
+            }
+            if (consume_keyword(p, "AS")) {
+                if (!parse_identifier(p, join_alias)) goto cleanup;
+            } else if (p->kind == TK_ID && !token_is_keyword(p, "ON") && !token_is_keyword(p, "USING") && jt != JOIN_CROSS) {
+                if (!parse_identifier(p, join_alias)) goto cleanup;
+            }
         }
 
         int t_idx = scope.count;
@@ -1611,19 +2992,41 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
         join_types[t_idx] = jt;
 
         if (jt != JOIN_CROSS) {
-            if (!consume_keyword(p, "ON")) goto cleanup;
-            if (!parse_comparison_predicate(p, &scope, &joins[t_idx])) goto cleanup;
-            if (joins[t_idx].op == TK_EQ && joins[t_idx].right_column) {
-                int right_col = -1;
-                if (joins[t_idx].right.table == t_idx) {
-                    left_join_cols[t_idx] = joins[t_idx].left.column;
-                    right_col = joins[t_idx].right.column;
-                } else if (joins[t_idx].left.table == t_idx) {
-                    left_join_cols[t_idx] = joins[t_idx].right.column;
-                    right_col = joins[t_idx].left.column;
+            if (consume_keyword(p, "USING")) {
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                char ucol[MAX_NAME_LEN];
+                if (!parse_identifier(p, ucol) || !consume_token(p, TK_RP)) goto cleanup;
+                int lcol = find_column_index(scope.tables[0], ucol);
+                int rcol = find_column_index(right, ucol);
+                if (lcol < 0 || rcol < 0) {
+                    report_database_error("column %s in USING not found in joined tables", ucol);
+                    goto cleanup;
                 }
-                if (right_col >= 0 && join_index_build(&join_indexes[t_idx], right, right_col)) {
+                joins[t_idx].left.table = 0;
+                joins[t_idx].left.column = lcol;
+                joins[t_idx].right.table = t_idx;
+                joins[t_idx].right.column = rcol;
+                joins[t_idx].right_column = true;
+                joins[t_idx].op = TK_EQ;
+                left_join_cols[t_idx] = lcol;
+                if (join_index_build(&join_indexes[t_idx], right, rcol)) {
                     use_hash[t_idx] = true;
+                }
+            } else {
+                if (!consume_keyword(p, "ON")) goto cleanup;
+                if (!parse_comparison_predicate(p, &scope, &joins[t_idx])) goto cleanup;
+                if (joins[t_idx].op == TK_EQ && joins[t_idx].right_column) {
+                    int right_col = -1;
+                    if (joins[t_idx].right.table == t_idx) {
+                        left_join_cols[t_idx] = joins[t_idx].left.column;
+                        right_col = joins[t_idx].right.column;
+                    } else if (joins[t_idx].left.table == t_idx) {
+                        left_join_cols[t_idx] = joins[t_idx].right.column;
+                        right_col = joins[t_idx].left.column;
+                    }
+                    if (right_col >= 0 && join_index_build(&join_indexes[t_idx], right, right_col)) {
+                        use_hash[t_idx] = true;
+                    }
                 }
             }
         }
@@ -1648,8 +3051,11 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     } else {
         for (int i = 0; i < proj_count; i++) {
             ProjItem* item = &proj_items[i];
-            if (item->type == PROJ_ROW_NUMBER || item->type == PROJ_RANK || item->type == PROJ_DENSE_RANK) {
-                item->data_type = TYPE_NUMBER;
+            if (item->is_window) {
+                if (item->type == PROJ_ROW_NUMBER || item->type == PROJ_RANK || item->type == PROJ_DENSE_RANK ||
+                    item->type == PROJ_NTILE || item->type == PROJ_SUM_OVER || item->type == PROJ_AVG_OVER || item->type == PROJ_COUNT_OVER) {
+                    item->data_type = TYPE_NUMBER;
+                }
                 if (item->has_partition && item->partition_name.column[0]) {
                     if (!resolve_column_reference(&scope, &item->partition_name, &item->partition_binding)) goto cleanup;
                     if (item->partition_binding.table & 0x1000) {
@@ -1698,12 +3104,39 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                         proj_items[h].is_hidden = true;
                     }
                 }
+                if (item->has_binding2 && item->raw_name2.column[0]) {
+                    if (!resolve_column_reference(&scope, &item->raw_name2, &item->binding2)) goto cleanup;
+                    if (item->binding2.table & 0x1000) {
+                        report_database_error("outer-scope column is not allowed in a window function");
+                        goto cleanup;
+                    }
+                    if (item->type == PROJ_LEAD || item->type == PROJ_LAG) {
+                        item->data_type = scope.tables[item->binding2.table]->columns[item->binding2.column].type;
+                    }
+                    bool found_2 = false;
+                    for (int c = 0; c < proj_count; c++) {
+                        if (proj_items[c].type == PROJ_COL &&
+                            proj_items[c].binding.table == item->binding2.table &&
+                            proj_items[c].binding.column == item->binding2.column) {
+                            found_2 = true; break;
+                        }
+                    }
+                    if (!found_2 && proj_count < MAX_COLUMNS) {
+                        int h = proj_count++;
+                        memset(&proj_items[h], 0, sizeof(ProjItem));
+                        proj_items[h].type = PROJ_COL;
+                        proj_items[h].binding = item->binding2;
+                        proj_items[h].raw_name = item->raw_name2;
+                        proj_items[h].data_type = scope.tables[item->binding2.table]->columns[item->binding2.column].type;
+                        proj_items[h].is_hidden = true;
+                    }
+                }
             } else if (item->type == PROJ_CASE) {
                 item->data_type = TYPE_VARCHAR2;
                 for (int b = 0; b < item->case_branch_count; b++) {
                     resolve_column_reference(&scope, &item->case_branches[b].raw_name, &item->case_branches[b].binding);
                 }
-            } else if (item->type >= PROJ_UPPER && item->type <= PROJ_IDENTITY) {
+            } else if (IS_SCALAR_FUNC(item->type)) {
                 if (!item->has_literal1 && item->raw_name.column[0]) {
                     if (!resolve_column_reference(&scope, &item->raw_name, &item->binding)) goto cleanup;
                     if (item->binding.table & 0x1000) {
@@ -1718,9 +3151,22 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                         goto cleanup;
                     }
                 }
+                if (item->has_binding3 && item->raw_name3.column[0]) {
+                    if (!resolve_column_reference(&scope, &item->raw_name3, &item->binding3)) goto cleanup;
+                    if (item->binding3.table & 0x1000) {
+                        report_database_error("outer-scope column is not allowed here: %s", item->raw_name3.column);
+                        goto cleanup;
+                    }
+                }
                 if (item->type == PROJ_LENGTH || item->type == PROJ_ABS || item->type == PROJ_ROUND ||
-                    item->type == PROJ_CEIL || item->type == PROJ_FLOOR || item->type == PROJ_MOD) {
+                    item->type == PROJ_CEIL || item->type == PROJ_FLOOR || item->type == PROJ_MOD ||
+                    item->type == PROJ_INSTR || item->type == PROJ_SQRT || item->type == PROJ_POWER ||
+                    item->type == PROJ_EXP || item->type == PROJ_LN || item->type == PROJ_LOG10 ||
+                    item->type == PROJ_SIGN || item->type == PROJ_RANDOM || item->type == PROJ_DATEDIFF ||
+                    item->type == PROJ_DATEPART || item->type == PROJ_JSON_VALID || item->type == PROJ_JSON_ARRAY_LENGTH) {
                     item->data_type = TYPE_NUMBER;
+                } else if (item->type == PROJ_DATEADD || item->type == PROJ_DATE_TRUNC) {
+                    item->data_type = TYPE_DATE;
                 } else {
                     item->data_type = TYPE_VARCHAR2;
                 }
@@ -1778,6 +3224,31 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 case PROJ_COALESCE:
                 case PROJ_NVL: snprintf(item->display_name, sizeof(item->display_name), "COALESCE(%s)", cname); break;
                 case PROJ_NVL2: snprintf(item->display_name, sizeof(item->display_name), "NVL2(%s)", cname); break;
+                case PROJ_REPLACE: snprintf(item->display_name, sizeof(item->display_name), "REPLACE(%s)", cname); break;
+                case PROJ_LPAD: snprintf(item->display_name, sizeof(item->display_name), "LPAD(%s)", cname); break;
+                case PROJ_RPAD: snprintf(item->display_name, sizeof(item->display_name), "RPAD(%s)", cname); break;
+                case PROJ_INSTR: snprintf(item->display_name, sizeof(item->display_name), "INSTR(%s)", cname); break;
+                case PROJ_LEFT: snprintf(item->display_name, sizeof(item->display_name), "LEFT(%s)", cname); break;
+                case PROJ_RIGHT: snprintf(item->display_name, sizeof(item->display_name), "RIGHT(%s)", cname); break;
+                case PROJ_INITCAP: snprintf(item->display_name, sizeof(item->display_name), "INITCAP(%s)", cname); break;
+                case PROJ_SPLIT_PART: snprintf(item->display_name, sizeof(item->display_name), "SPLIT_PART(%s)", cname); break;
+                case PROJ_REPEAT: snprintf(item->display_name, sizeof(item->display_name), "REPEAT(%s)", cname); break;
+                case PROJ_SQRT: snprintf(item->display_name, sizeof(item->display_name), "SQRT(%s)", cname); break;
+                case PROJ_POWER: snprintf(item->display_name, sizeof(item->display_name), "POWER(%s)", cname); break;
+                case PROJ_EXP: snprintf(item->display_name, sizeof(item->display_name), "EXP(%s)", cname); break;
+                case PROJ_LN: snprintf(item->display_name, sizeof(item->display_name), "LN(%s)", cname); break;
+                case PROJ_LOG10: snprintf(item->display_name, sizeof(item->display_name), "LOG10(%s)", cname); break;
+                case PROJ_SIGN: snprintf(item->display_name, sizeof(item->display_name), "SIGN(%s)", cname); break;
+                case PROJ_RANDOM: snprintf(item->display_name, sizeof(item->display_name), "RANDOM()"); break;
+                case PROJ_UUID: snprintf(item->display_name, sizeof(item->display_name), "UUID()"); break;
+                case PROJ_MD5: snprintf(item->display_name, sizeof(item->display_name), "MD5(%s)", cname); break;
+                case PROJ_SHA256: snprintf(item->display_name, sizeof(item->display_name), "SHA256(%s)", cname); break;
+                case PROJ_DATEADD: snprintf(item->display_name, sizeof(item->display_name), "DATEADD(%s)", cname); break;
+                case PROJ_DATEDIFF: snprintf(item->display_name, sizeof(item->display_name), "DATEDIFF(%s)", cname); break;
+                case PROJ_DATE_TRUNC: snprintf(item->display_name, sizeof(item->display_name), "DATE_TRUNC(%s)", cname); break;
+                case PROJ_DATEPART: snprintf(item->display_name, sizeof(item->display_name), "DATEPART(%s)", cname); break;
+                case PROJ_JSON_VALID: snprintf(item->display_name, sizeof(item->display_name), "JSON_VALID(%s)", cname); break;
+                case PROJ_JSON_ARRAY_LENGTH: snprintf(item->display_name, sizeof(item->display_name), "JSON_ARRAY_LENGTH(%s)", cname); break;
                 case PROJ_IDENTITY:
                     if (!item->display_name[0]) snprintf(item->display_name, sizeof(item->display_name), "%s", cname);
                     break;
@@ -2010,7 +3481,11 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     }
                 }
             }
-            if (target_proj < 0) { report_database_error("ORDER BY column not found: %s", cn.column); goto cleanup; }
+            if (target_proj < 0) {
+                if (scope.count > 0 && scope.tables[0]) report_column_not_found(scope.tables[0], cn.column);
+                else report_database_error("ORDER BY column not found: %s", cn.column);
+                goto cleanup;
+            }
             bool desc = false;
             if (consume_keyword(p, "DESC")) desc = true;
             else consume_keyword(p, "ASC");
@@ -2085,7 +3560,7 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     int selected = 0, pairs = 0;
     bool work_limit = false;
     int current_tuple[MAX_SCOPE_TABLES] = {0};
-    if (scope.count > 1 && join_types[1] == JOIN_FULL) {
+    if (scope.count > 1 && (join_types[1] == JOIN_FULL || join_types[1] == JOIN_RIGHT)) {
         right_matched = calloc((size_t)scope.tables[1]->row_count, sizeof(bool));
     }
 
@@ -2335,8 +3810,14 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     src2 = (!(t2 & 0x1000) && t2 < scope.count && results[r].indices[t2] >= 0) ?
                         &scope.rows[t2]->values[proj_items[i].binding2.column] : &null_val;
                 }
+                const Value* src3 = NULL;
+                if (proj_items[i].has_binding3) {
+                    int t3 = proj_items[i].binding3.table;
+                    src3 = (!(t3 & 0x1000) && t3 < scope.count && results[r].indices[t3] >= 0) ?
+                        &scope.rows[t3]->values[proj_items[i].binding3.column] : &null_val;
+                }
 
-                if (proj_items[i].type == PROJ_ROW_NUMBER || proj_items[i].type == PROJ_RANK || proj_items[i].type == PROJ_DENSE_RANK) {
+                if (proj_items[i].is_window) {
                     /* Placeholder; real values are assigned after final sorting. */
                     snprintf(row->cells[i].text, sizeof(row->cells[i].text), "%d", total_output_rows);
                     row->cells[i].is_null = false;
@@ -2351,8 +3832,8 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     }
                 } else if (proj_items[i].type == PROJ_CASE) {
                     evaluate_case_item(&proj_items[i], &scope, &row->cells[i]);
-                } else if (proj_items[i].type >= PROJ_UPPER && proj_items[i].type <= PROJ_IDENTITY) {
-                    evaluate_scalar_item(&proj_items[i], src, src2, &row->cells[i]);
+                } else if (IS_SCALAR_FUNC(proj_items[i].type)) {
+                    evaluate_scalar_item(&proj_items[i], src, src2, src3, &row->cells[i]);
                 } else if (proj_items[i].expr_op != 0 && !src->is_null && !proj_items[i].expr_operand.is_null) {
                     long double res = 0;
                     if (proj_items[i].expr_op == 'C') {
@@ -2414,7 +3895,7 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     /* If no explicit ORDER BY was specified, check if any window function requires sorting */
     if (sort_count == 0 && total_output_rows > 1) {
         for (int i = 0; i < proj_count; i++) {
-            if (proj_items[i].type == PROJ_ROW_NUMBER || proj_items[i].type == PROJ_RANK || proj_items[i].type == PROJ_DENSE_RANK) {
+            if (proj_items[i].is_window) {
                 if (proj_items[i].has_partition) {
                     for (int c = 0; c < proj_count; c++) {
                         if (proj_items[c].type == PROJ_COL &&
@@ -2446,7 +3927,7 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
         }
     } else if (sort_count > 0 && total_output_rows > 1) {
         for (int i = 0; i < proj_count; i++) {
-            if ((proj_items[i].type == PROJ_ROW_NUMBER || proj_items[i].type == PROJ_RANK || proj_items[i].type == PROJ_DENSE_RANK) &&
+            if (proj_items[i].is_window &&
                 proj_items[i].has_partition && sort_count < MAX_COLUMNS) {
                 int part_proj = -1;
                 for (int c = 0; c < proj_count; c++) {
@@ -2472,12 +3953,12 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
         sort_row_data(rows, total_output_rows, sort_keys, sort_count);
     }
 
-    /* Window functions are evaluated over the final (sorted) row order so
-       ROW_NUMBER() reflects ORDER BY and RANK() ties share a rank. */
+    /* Window functions are evaluated over the final (sorted) row order */
     for (int i = 0; i < proj_count; i++) {
-        if (proj_items[i].type != PROJ_ROW_NUMBER && proj_items[i].type != PROJ_RANK && proj_items[i].type != PROJ_DENSE_RANK) continue;
+        if (!proj_items[i].is_window) continue;
         int order_idx = -1;
         bool order_desc = proj_items[i].expr_op == 'D';
+        (void)order_desc;
         if (proj_items[i].raw_name.column[0] && !(proj_items[i].binding.table & 0x1000)) {
             for (int c = 0; c < proj_count; c++) {
                 if (proj_items[c].type == PROJ_COL &&
@@ -2499,41 +3980,119 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 }
             }
         }
-        int rank = 0, seq = 0, dense_rank = 0;
-        for (int r = 0; r < total_output_rows; r++) {
-            bool partition_start = (r == 0);
-            if (part_idx >= 0 && r > 0) {
-                const Value* cur_p = &rows[r].cells[part_idx];
-                const Value* prev_p = &rows[r - 1].cells[part_idx];
-                if ((cur_p->is_null != prev_p->is_null) ||
-                    (!cur_p->is_null && !prev_p->is_null &&
-                     compare_typed_values(proj_items[part_idx].data_type, cur_p, prev_p) != 0)) {
-                    partition_start = true;
+        int target_val_idx = -1;
+        if (proj_items[i].has_binding2 && proj_items[i].raw_name2.column[0]) {
+            for (int c = 0; c < proj_count; c++) {
+                if (proj_items[c].type == PROJ_COL &&
+                    proj_items[c].binding.table == proj_items[i].binding2.table &&
+                    proj_items[c].binding.column == proj_items[i].binding2.column) {
+                    target_val_idx = c;
+                    break;
                 }
             }
-            if (partition_start) {
-                seq = 1;
-                rank = 1;
-                dense_rank = 1;
-            } else {
+        }
+
+        for (int r = 0; r < total_output_rows; ) {
+            int p_start = r;
+            int p_end = r;
+            while (p_end + 1 < total_output_rows) {
+                if (part_idx >= 0) {
+                    const Value* cur_p = &rows[p_end + 1].cells[part_idx];
+                    const Value* prev_p = &rows[p_end].cells[part_idx];
+                    if ((cur_p->is_null != prev_p->is_null) ||
+                        (!cur_p->is_null && !prev_p->is_null &&
+                         compare_typed_values(proj_items[part_idx].data_type, cur_p, prev_p) != 0)) {
+                        break;
+                    }
+                }
+                p_end++;
+            }
+            int p_size = p_end - p_start + 1;
+            int rank = 0, seq = 0, dense_rank = 0;
+            for (int curr = p_start; curr <= p_end; curr++) {
                 seq++;
-                if (proj_items[i].type == PROJ_ROW_NUMBER || order_idx < 0) {
-                    rank = seq;
-                    dense_rank = seq;
+                if (order_idx < 0) {
+                    rank = seq; dense_rank = seq;
+                } else if (curr == p_start) {
+                    rank = 1; dense_rank = 1;
                 } else {
-                    const Value* cur = &rows[r].cells[order_idx];
-                    const Value* prev = &rows[r - 1].cells[order_idx];
+                    const Value* cur = &rows[curr].cells[order_idx];
+                    const Value* prev = &rows[curr - 1].cells[order_idx];
                     bool same = (cur->is_null && prev->is_null) ||
                         (!cur->is_null && !prev->is_null &&
                          compare_typed_values(proj_items[order_idx].data_type, cur, prev) == 0);
                     rank = same ? rank : seq;
                     dense_rank = same ? dense_rank : (dense_rank + 1);
                 }
+
+                if (proj_items[i].type == PROJ_ROW_NUMBER) {
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", seq);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_RANK) {
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", rank);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_DENSE_RANK) {
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", dense_rank);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_NTILE) {
+                    int k = proj_items[i].ntile_buckets > 0 ? proj_items[i].ntile_buckets : 1;
+                    int bucket = ((seq - 1) * k) / p_size + 1;
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", bucket);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_LAG) {
+                    int off = proj_items[i].nav_offset > 0 ? proj_items[i].nav_offset : 1;
+                    int target_r = curr - off;
+                    if (target_r >= p_start && target_val_idx >= 0) {
+                        rows[curr].cells[i] = rows[target_r].cells[target_val_idx];
+                    } else {
+                        rows[curr].cells[i] = proj_items[i].nav_default;
+                    }
+                } else if (proj_items[i].type == PROJ_LEAD) {
+                    int off = proj_items[i].nav_offset > 0 ? proj_items[i].nav_offset : 1;
+                    int target_r = curr + off;
+                    if (target_r <= p_end && target_val_idx >= 0) {
+                        rows[curr].cells[i] = rows[target_r].cells[target_val_idx];
+                    } else {
+                        rows[curr].cells[i] = proj_items[i].nav_default;
+                    }
+                } else if (proj_items[i].type == PROJ_SUM_OVER || proj_items[i].type == PROJ_AVG_OVER ||
+                           proj_items[i].type == PROJ_COUNT_OVER) {
+                    int f_start = p_start;
+                    int f_end = curr;
+                    if (proj_items[i].has_frame) {
+                        f_start = (proj_items[i].frame_start_preceding < 0) ? p_start : (curr - proj_items[i].frame_start_preceding);
+                        if (f_start < p_start) f_start = p_start;
+                        f_end = (proj_items[i].frame_end_following < 0) ? p_end : (curr + proj_items[i].frame_end_following);
+                        if (f_end > p_end) f_end = p_end;
+                    }
+                    long double sum = 0.0L;
+                    int count = 0;
+                    for (int fr = f_start; fr <= f_end; fr++) {
+                        if (target_val_idx >= 0) {
+                            const Value* v = &rows[fr].cells[target_val_idx];
+                            if (!v->is_null) {
+                                sum += strtold(v->text, NULL);
+                                count++;
+                            }
+                        } else {
+                            count++;
+                        }
+                    }
+                    if (proj_items[i].type == PROJ_COUNT_OVER) {
+                        snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", count);
+                        rows[curr].cells[i].is_null = false;
+                    } else if (count == 0) {
+                        rows[curr].cells[i].is_null = true;
+                    } else if (proj_items[i].type == PROJ_SUM_OVER) {
+                        format_decimal_val(sum, rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text));
+                        rows[curr].cells[i].is_null = false;
+                    } else {
+                        format_decimal_val(sum / count, rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text));
+                        rows[curr].cells[i].is_null = false;
+                    }
+                }
             }
-            (void)order_desc;
-            int out_val = (proj_items[i].type == PROJ_DENSE_RANK) ? dense_rank : rank;
-            snprintf(rows[r].cells[i].text, sizeof(rows[r].cells[i].text), "%d", out_val);
-            rows[r].cells[i].is_null = false;
+            r = p_end + 1;
         }
     }
 
@@ -2575,6 +4134,28 @@ cleanup:
     free(joins);
     free(filter);
     free(proj_items);
+    if (is_v_table && v_table) {
+        free_pg_catalog_virtual_table(v_table);
+        free(v_table);
+        v_table = NULL;
+    }
+    while (temp_table_count > 0) {
+        int idx = temp_tables[--temp_table_count];
+        if (idx == g_db->table_count - 1) {
+            release_table_storage(&g_db->tables[--g_db->table_count]);
+            memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
+        } else if (idx >= 0 && idx < g_db->table_count) {
+            release_table_storage(&g_db->tables[idx]);
+            for (int k = idx; k < g_db->table_count - 1; k++) {
+                g_db->tables[k] = g_db->tables[k + 1];
+            }
+            g_db->table_count--;
+            memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
+            for (int k = 0; k < temp_table_count; k++) {
+                if (temp_tables[k] > idx) temp_tables[k]--;
+            }
+        }
+    }
     return ok;
 }
 
@@ -2663,7 +4244,7 @@ static bool execute_select_query_impl(Parser* p) {
 }
 
 bool execute_select_query(Parser* p) {
-    static unsigned depth = 0;
+    THREAD_LOCAL static unsigned depth = 0;
     if (depth >= 16) return report_database_error("SELECT nesting limit exceeded");
     depth++;
     bool ok = execute_select_query_impl(p);
@@ -2676,6 +4257,7 @@ bool execute_with_query(Parser* p) {
        must not run in read-only mode or on follower nodes. */
     if (g_readonly) return report_database_error("cannot execute WITH in read-only mode");
     if (g_raft_role == RAFT_FOLLOWER) return report_database_error("follower nodes accept read-only queries");
+    consume_keyword(p, "RECURSIVE");
     char cte_name[MAX_NAME_LEN];
     if (!parse_identifier(p, cte_name) || !consume_keyword(p, "AS") || !consume_token(p, TK_LP)) {
         return report_database_error("expected CTE identifier AS (SELECT ...)");
@@ -2725,17 +4307,26 @@ bool execute_with_query(Parser* p) {
         free(cte_table);
         return report_database_error("database table capacity reached for CTE");
     }
+    int cte_index = g_db->table_count;
     g_db->tables[g_db->table_count++] = *cte_table;
     free(cte_table);
 
     if (!consume_keyword(p, "SELECT")) {
-        release_table_storage(&g_db->tables[--g_db->table_count]);
+        release_table_storage(&g_db->tables[cte_index]);
+        for (int k = cte_index; k < g_db->table_count - 1; k++) {
+            g_db->tables[k] = g_db->tables[k + 1];
+        }
+        g_db->table_count--;
         memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
         return report_database_error("expected SELECT following WITH clause");
     }
 
     bool ok = execute_select_query(p);
-    release_table_storage(&g_db->tables[--g_db->table_count]);
+    release_table_storage(&g_db->tables[cte_index]);
+    for (int k = cte_index; k < g_db->table_count - 1; k++) {
+        g_db->tables[k] = g_db->tables[k + 1];
+    }
+    g_db->table_count--;
     memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
     return ok;
 }

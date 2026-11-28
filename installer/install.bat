@@ -59,6 +59,26 @@ if exist "%SOURCE_PDB%" (
     copy /Y "%SOURCE_PDB%" "%TARGET_DIR%\opendata.pdb" >nul
 )
 
+:: Copy designer.png icon if present
+set "SOURCE_ICON=%~dp0designer.png"
+if not exist "%SOURCE_ICON%" set "SOURCE_ICON=%~dp0Designer.png"
+if not exist "%SOURCE_ICON%" set "SOURCE_ICON=%~dp0..\designer.png"
+if not exist "%SOURCE_ICON%" set "SOURCE_ICON=%~dp0..\Designer.png"
+if exist "%SOURCE_ICON%" (
+    echo Installing designer.png icon to "%TARGET_DIR%"...
+    copy /Y "%SOURCE_ICON%" "%TARGET_DIR%\designer.png" >nul
+)
+
+:: Configure Windows Terminal Profile (JSON Fragment Extension)
+echo Configuring Windows Terminal Profile...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$wtDir = 'C:\ProgramData\Microsoft\Windows Terminal\Fragments\OpenDataSQL';" ^
+    "if (-not (Test-Path $wtDir)) { New-Item -ItemType Directory -Path $wtDir -Force | Out-Null };" ^
+    "$icon = 'C:\Program Files\OpenDataSQL\bin\designer.png';" ^
+    "if (Test-Path '%SOURCE_ICON%') { Copy-Item '%SOURCE_ICON%' (Join-Path $wtDir 'designer.png') -Force -ErrorAction SilentlyContinue };" ^
+    "$json = '{\"\"$schema\"\": \"\"https://aka.ms/terminal-profiles-schema\"\", \"\"profiles\"\": [{\"\"guid\"\": \"\"{9f193850-8b6b-4e6f-a89f-29d6d354b231}\"\", \"\"name\"\": \"\"PC/OpenData SQL\"\", \"\"commandline\"\": \"\"\"\"C:\\Program Files\\OpenDataSQL\\bin\\opendata.exe\"\"\"\", \"\"icon\"\": \"\"C:\\Program Files\\OpenDataSQL\\bin\\designer.png\"\", \"\"startingDirectory\"\": \"\"%USERPROFILE%\"\", \"\"hidden\"\": false}]}';" ^
+    "[System.IO.File]::WriteAllText((Join-Path $wtDir 'opendata.json'), $json, [System.Text.Encoding]::UTF8);"
+
 :: Remove legacy standalone test binary if present
 if exist "%TARGET_DIR%\OpenDataSQLtest.exe" (
     del /F /Q "%TARGET_DIR%\OpenDataSQLtest.exe" >nul 2>&1
@@ -84,6 +104,8 @@ echo PC/OpenData SQL Server installed successfully (System-Wide)!
 echo Target: %TARGET_DIR%
 echo Installed:
 echo   - opendata.exe (SQL Server Engine ^& Built-In Self-Test)
+echo   - designer.png (Application and Windows Terminal Icon)
+echo Terminal Profile: Windows Terminal Profile configured (PC/OpenData SQL)
 echo System PATH: Configured for all users
 echo Scope: Machine-Wide (NO LOCAL USER INSTALL)
 echo.

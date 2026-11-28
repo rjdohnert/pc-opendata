@@ -187,6 +187,8 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
     bool ok = false;
     bool is_index_create = false;
     bool is_index_drop = false;
+    bool is_trigger_create = false;
+    bool is_trigger_drop = false;
 
     if (!strcmp(command, "CREATE")) {
         if (token_is_keyword(p, "INDEX") || token_is_keyword(p, "UNIQUE")) {
@@ -245,6 +247,111 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
                     }
                 }
             }
+        } else if (token_is_keyword(p, "VIEW") || token_is_keyword(p, "OR")) {
+            bool replace = false;
+            if (consume_keyword(p, "OR")) {
+                if (!consume_keyword(p, "REPLACE") || !consume_keyword(p, "VIEW")) ok = false;
+                else replace = true;
+            } else if (!consume_keyword(p, "VIEW")) ok = false;
+            else ok = true;
+            char view_name[MAX_NAME_LEN];
+            if (ok && (!parse_identifier(p, view_name))) ok = false;
+            if (ok && consume_token(p, TK_LP)) {
+                while (p->kind != TK_RP && p->kind != TK_END) scan_next_token(p);
+                consume_token(p, TK_RP);
+            }
+            if (ok && !consume_keyword(p, "AS")) ok = false;
+            if (ok) {
+                const char* qstart = p->cursor;
+                if (p->token_start && p->token_start < qstart) qstart = p->token_start;
+                char view_query[MAX_QUERY_LEN] = {0};
+                snprintf(view_query, sizeof(view_query), "%s", qstart);
+                size_t qlen = strlen(view_query);
+                while (qlen > 0 && (view_query[qlen - 1] == ';' || is_sql_whitespace(view_query[qlen - 1]))) {
+                    view_query[--qlen] = '\0';
+                }
+                while (p->kind != TK_SEMI && p->kind != TK_END) scan_next_token(p);
+                if (p->kind == TK_SEMI) scan_next_token(p);
+                ok = execute_create_view_in_db(candidate, view_name, view_query, replace);
+            }
+        } else if (token_is_keyword(p, "TRIGGER") || (token_is_keyword(p, "OR") && p->cursor && strstr(p->cursor, "TRIGGER"))) {
+            is_trigger_create = true;
+            bool replace = false;
+            if (consume_keyword(p, "OR")) {
+                if (!consume_keyword(p, "REPLACE") || !consume_keyword(p, "TRIGGER")) ok = false;
+                else replace = true;
+            } else if (!consume_keyword(p, "TRIGGER")) ok = false;
+            else ok = true;
+            bool if_not_exists = false;
+            if (ok && consume_keyword(p, "IF")) {
+                if (consume_keyword(p, "NOT") && consume_keyword(p, "EXISTS")) if_not_exists = true;
+                else ok = false;
+            }
+            char trig_name[MAX_NAME_LEN] = {0};
+            if (ok && !parse_identifier(p, trig_name)) ok = false;
+            TriggerTime timing = TRIGGER_TIME_AFTER;
+            if (ok) {
+                if (consume_keyword(p, "BEFORE")) timing = TRIGGER_TIME_BEFORE;
+                else if (consume_keyword(p, "AFTER")) timing = TRIGGER_TIME_AFTER;
+                else ok = false;
+            }
+            TriggerEvent event = TRIGGER_EVENT_INSERT;
+            if (ok) {
+                if (consume_keyword(p, "INSERT")) event = TRIGGER_EVENT_INSERT;
+                else if (consume_keyword(p, "UPDATE")) event = TRIGGER_EVENT_UPDATE;
+                else if (consume_keyword(p, "DELETE")) event = TRIGGER_EVENT_DELETE;
+                else ok = false;
+            }
+            char target_table[MAX_NAME_LEN] = {0};
+            if (ok && (!consume_keyword(p, "ON") || !parse_identifier(p, target_table))) ok = false;
+            if (ok && consume_keyword(p, "FOR")) {
+                consume_keyword(p, "EACH");
+                consume_keyword(p, "ROW");
+            }
+            char action_sql[MAX_QUERY_LEN] = {0};
+            if (ok) {
+                if (consume_keyword(p, "EXECUTE")) {
+                    if (p->kind == TK_STRING || p->kind == TK_ID) {
+                        snprintf(action_sql, sizeof(action_sql), "%s", p->text);
+                        scan_next_token(p);
+                    } else {
+                        const char* rest = p->cursor;
+                        if (p->token_start && p->token_start < rest) rest = p->token_start;
+                        snprintf(action_sql, sizeof(action_sql), "%s", rest);
+                    }
+                } else if (consume_keyword(p, "BEGIN")) {
+                    const char* bstart = p->cursor;
+                    if (p->token_start && p->token_start < bstart) bstart = p->token_start;
+                    const char* bend = strstr(bstart, "END");
+                    if (bend) {
+                        size_t blen = (size_t)(bend - bstart);
+                        if (blen >= sizeof(action_sql)) blen = sizeof(action_sql) - 1;
+                        memcpy(action_sql, bstart, blen);
+                        action_sql[blen] = '\0';
+                        p->cursor = bend + 3;
+                        scan_next_token(p);
+                    } else {
+                        snprintf(action_sql, sizeof(action_sql), "%s", bstart);
+                    }
+                } else {
+                    const char* rest = p->cursor;
+                    if (p->token_start && p->token_start < rest) rest = p->token_start;
+                    snprintf(action_sql, sizeof(action_sql), "%s", rest);
+                }
+            }
+            size_t alen = strlen(action_sql);
+            while (alen > 0 && (action_sql[alen - 1] == ';' || is_sql_whitespace(action_sql[alen - 1]))) {
+                action_sql[--alen] = '\0';
+            }
+            while (p->kind != TK_SEMI && p->kind != TK_END) scan_next_token(p);
+            if (p->kind == TK_SEMI) scan_next_token(p);
+            if (ok) {
+                if (if_not_exists && find_trigger_index(candidate, trig_name) >= 0) {
+                    ok = true;
+                } else {
+                    ok = execute_create_trigger_in_db(candidate, trig_name, target_table, timing, event, action_sql, replace);
+                }
+            }
         } else {
             ok = execute_create_table(p, candidate);
         }
@@ -275,6 +382,35 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
                     ok = execute_drop_index_in_db(candidate, idx_name);
                 }
             }
+        } else if (token_is_keyword(p, "VIEW")) {
+            consume_keyword(p, "VIEW");
+            ok = true;
+            bool if_exists = false;
+            if (consume_keyword(p, "IF")) {
+                if (!consume_keyword(p, "EXISTS")) ok = false;
+                else if_exists = true;
+            }
+            char view_name[MAX_NAME_LEN];
+            if (ok && (!parse_identifier(p, view_name) || !consume_statement_end(p))) {
+                ok = false;
+            } else if (ok) {
+                ok = execute_drop_view_in_db(candidate, view_name, if_exists);
+            }
+        } else if (token_is_keyword(p, "TRIGGER")) {
+            is_trigger_drop = true;
+            consume_keyword(p, "TRIGGER");
+            ok = true;
+            bool if_exists = false;
+            if (consume_keyword(p, "IF")) {
+                if (!consume_keyword(p, "EXISTS")) ok = false;
+                else if_exists = true;
+            }
+            char trig_name[MAX_NAME_LEN];
+            if (ok && (!parse_identifier(p, trig_name) || !consume_statement_end(p))) {
+                ok = false;
+            } else if (ok) {
+                ok = execute_drop_trigger_in_db(candidate, trig_name, if_exists);
+            }
         } else {
             ok = execute_drop_table(p, candidate);
         }
@@ -301,6 +437,8 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
     if (!g_silent_mode) {
         if (is_index_create) puts("Index created.");
         else if (is_index_drop) puts("Index dropped.");
+        else if (is_trigger_create) puts("Trigger created.");
+        else if (is_trigger_drop) puts("Trigger dropped.");
         else if (!strcmp(command, "CREATE")) puts("Table created.");
         else if (!strcmp(command, "DROP")) puts("Table dropped.");
         else if (!strcmp(command, "ALTER")) puts("Table altered.");

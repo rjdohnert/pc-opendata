@@ -119,6 +119,8 @@ typedef struct {
    bool has_default;
    char default_value[MAX_VAL_LEN];
    bool auto_increment;
+   bool has_check;
+   char check_expr[MAX_VAL_LEN];
 } ColumnDef;
 typedef struct { Value values[MAX_COLUMNS]; } Row;
 
@@ -236,6 +238,33 @@ typedef struct {
    uint32_t privileges;
 } TableGrant;
 
+#define MAX_VIEWS 64
+typedef struct {
+   char name[MAX_NAME_LEN];
+   char query[MAX_QUERY_LEN];
+} ViewDef;
+
+#define MAX_TRIGGERS 64
+typedef enum {
+    TRIGGER_EVENT_INSERT = 1,
+    TRIGGER_EVENT_UPDATE = 2,
+    TRIGGER_EVENT_DELETE = 4
+} TriggerEvent;
+
+typedef enum {
+    TRIGGER_TIME_BEFORE = 1,
+    TRIGGER_TIME_AFTER = 2
+} TriggerTime;
+
+typedef struct {
+    char name[MAX_NAME_LEN];
+    char table_name[MAX_NAME_LEN];
+    TriggerTime timing;
+    TriggerEvent event;
+    char action_sql[MAX_QUERY_LEN];
+    bool enabled;
+} TriggerDef;
+
 typedef struct {
    int table_count;
    Table tables[MAX_TABLES];
@@ -245,6 +274,10 @@ typedef struct {
    UserAccount users[MAX_USERS];
    int grant_count;
    TableGrant grants[MAX_GRANTS];
+   int view_count;
+   ViewDef views[MAX_VIEWS];
+   int trigger_count;
+   TriggerDef triggers[MAX_TRIGGERS];
 } Database;
 
 /* Phase 1: High-Concurrency Multi-User OLTP Concurrency Model */
@@ -464,6 +497,7 @@ typedef struct {
 
 extern Database *g_db, *g_committed;
 extern bool g_pending, g_timing, g_io_uncertain, g_readonly, g_autocommit;
+extern bool g_on_error_stop, g_stats_enabled;
 extern bool g_silent_mode;
 extern bool g_interactive_shell;
 extern bool g_self_test_running;
@@ -587,6 +621,16 @@ void unlock_engine_state(void);
 char uppercase_ascii(char c);
 bool validate_relational_integrity(const Database* db);
 bool execute_user_catalog_statement(Parser* p, const char* command);
+int find_view_index(const Database* db, const char* name);
+bool execute_create_view_in_db(Database* db, const char* name, const char* query, bool replace);
+bool execute_drop_view_in_db(Database* db, const char* name, bool if_exists);
+Table* materialize_view_as_table(Database* db, const ViewDef* view);
+int find_trigger_index(const Database* db, const char* name);
+bool execute_create_trigger_in_db(Database* db, const char* name, const char* table_name,
+                                  TriggerTime timing, TriggerEvent event, const char* action_sql, bool replace);
+bool execute_drop_trigger_in_db(Database* db, const char* name, bool if_exists);
+void fire_table_triggers(Database* db, const char* table_name, TriggerTime timing, TriggerEvent event);
+bool validate_row_check_constraints(const Table* table, const Row* row);
 bool execute_grant_statement(Parser* p, bool granting);
 bool execute_show_grants(void);
 bool user_has_table_privilege(const Database* db, const char* user, const char* table, uint32_t privilege);
@@ -702,6 +746,7 @@ uint8_t* buffer_pool_fetch(BufferPool* bp, int fd, uint32_t page_id, bool is_wri
 void buffer_pool_unpin(BufferPool* bp, uint32_t page_id, bool is_dirty);
 bool buffer_pool_flush_all(BufferPool* bp, int fd);
 uint32_t buffer_pool_alloc_page(BufferPool* bp, int fd, uint16_t page_type);
+bool buffer_pool_free_page(BufferPool* bp, int fd, uint32_t page_id);
 void buffer_pool_destroy(BufferPool* bp, int fd);
 bool slotted_overflow_write(BufferPool* bp, int fd, const uint8_t* data, size_t len, uint32_t* out_first_page);
 bool slotted_overflow_read(BufferPool* bp, int fd, uint32_t first_page, uint8_t* dest, size_t dest_cap, size_t* out_len);
@@ -752,8 +797,33 @@ typedef enum {
     FORMAT_BOX = 3,
     FORMAT_MARKDOWN = 4,
     FORMAT_VERTICAL = 5,
-    FORMAT_TSV = 6
+    FORMAT_TSV = 6,
+    FORMAT_JSONL = 7,
+    FORMAT_HTML = 8
 } OutputFormat;
+
+typedef struct {
+    char sql[MAX_QUERY_LEN];
+    double elapsed_ms;
+    int rows_affected;
+    size_t memory_bytes;
+    bool has_profile;
+} QueryProfile;
+extern QueryProfile g_last_profile;
+
+#define MAX_SESSION_VARS 64
+typedef struct {
+    char name[64];
+    char value[256];
+} SessionVar;
+extern SessionVar g_session_vars[MAX_SESSION_VARS];
+extern int g_session_var_count;
+void set_session_variable(const char* name, const char* value);
+const char* get_session_variable(const char* name);
+void substitute_session_variables(const char* input, char* output, size_t out_cap);
+bool execute_migrate_up(const char* dir_path);
+bool execute_migrate_status(void);
+void format_sql_query(const char* sql, char* output, size_t out_cap);
 
 extern OutputFormat g_output_format;
 
@@ -763,6 +833,11 @@ bool export_table_json(const Database* db, const char* table_name, const char* f
 bool import_table_json(Database* db, const char* table_name, const char* filepath);
 bool extract_json_value(const char* json, const char* path, char* out_val, size_t out_cap);
 bool opendata_extract_json(const char* json, const char* path, char* out_val, size_t out_cap);
+bool is_valid_json_text(const char* s);
+int count_json_array_elements(const char* s);
+void generate_uuid_v4(char out[37]);
+void compute_md5_hex(const void* data, size_t len, char hex_out[33]);
+void compute_sha256_hex(const void* data, size_t len, char hex_out[65]);
 bool execute_export_statement(Parser* p);
 bool execute_import_statement(Parser* p);
 bool run_csv_import_wizard(Database* db);
@@ -972,6 +1047,7 @@ bool kill_client_session(int session_id);
 int get_active_session_count(void);
 
 /* Phase 4: Native VECTOR(dim) SIMD Distance Functions */
+#define VECTOR_MAX_DIM 1536
 int parse_vector_floats(const char* text, float* out_vals, int max_dim);
 bool vector_quantize_sq8(const float* vec, int dim, VectorSQ8* out_sq8);
 double vector_sq8_cosine_distance(const VectorSQ8* a, const VectorSQ8* b);

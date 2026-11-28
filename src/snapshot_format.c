@@ -83,7 +83,11 @@ static bool tde_encrypt_image(Image* image) {
 #else
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
     if (!ctx) { secure_wipe(key_bytes, sizeof(key_bytes)); return false; }
-    RAND_bytes(iv, sizeof(iv));
+    if (RAND_bytes(iv, sizeof(iv)) != 1) {
+        secure_wipe(key_bytes, sizeof(key_bytes));
+        EVP_CIPHER_CTX_free(ctx);
+        return false;
+    }
     if (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, key_bytes, iv) != 1) {
         secure_wipe(key_bytes, sizeof(key_bytes));
         EVP_CIPHER_CTX_free(ctx); return false;
@@ -156,6 +160,11 @@ static bool tde_decrypt_image(Image* image) {
     BCryptDestroyKey(key_h);
     BCryptCloseAlgorithmProvider(alg, 0);
     secure_wipe(key_bytes, sizeof(key_bytes));
+    if (plain_len != orig_sz) {
+        free(plain);
+        report_database_error("TDE decryption failed: payload size mismatch");
+        return false;
+    }
 #else
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
     if (!ctx) { secure_wipe(key_bytes, sizeof(key_bytes)); free(plain); return false; }
@@ -175,6 +184,11 @@ static bool tde_decrypt_image(Image* image) {
     total_plain += outlen;
     EVP_CIPHER_CTX_free(ctx);
     secure_wipe(key_bytes, sizeof(key_bytes));
+    if ((uint32_t)total_plain != orig_sz) {
+        free(plain);
+        report_database_error("TDE decryption failed: payload size mismatch");
+        return false;
+    }
 #endif
     free(image->data);
     image->data = plain;

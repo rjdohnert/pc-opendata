@@ -187,6 +187,26 @@ static bool parse_single_column_def(Parser* p, Table* table, ColumnDef* c, bool*
                 !parse_identifier(p, c->ref_column) || !consume_token(p, TK_RP)) return false;
             saw_ref = true;
             if (!parse_fk_actions(p, c)) return false;
+        } else if (consume_keyword(p, "CHECK")) {
+            if (!consume_token(p, TK_LP)) return false;
+            c->has_check = true;
+            const char* start = p->token_start;
+            int paren_depth = 1;
+            while (p->kind != TK_END && paren_depth > 0) {
+                if (p->kind == TK_LP) paren_depth++;
+                else if (p->kind == TK_RP) {
+                    paren_depth--;
+                    if (paren_depth == 0) break;
+                }
+                scan_next_token(p);
+            }
+            const char* end = p->token_start;
+            size_t len = (size_t)(end - start);
+            while (len > 0 && is_sql_whitespace(start[len - 1])) len--;
+            if (len >= sizeof(c->check_expr)) len = sizeof(c->check_expr) - 1;
+            memcpy(c->check_expr, start, len);
+            c->check_expr[len] = '\0';
+            if (!consume_token(p, TK_RP)) return false;
         } else break;
     }
     return true;
@@ -325,6 +345,36 @@ bool execute_create_table(Parser* p, Database* db) {
             if (!parse_identifier(p, c->ref_table) || !consume_token(p, TK_LP) ||
                 !parse_identifier(p, c->ref_column) || !consume_token(p, TK_RP)) return false;
             if (!parse_fk_actions(p, c)) return false;
+        } else if (consume_keyword(p, "CHECK")) {
+            if (!consume_token(p, TK_LP)) return false;
+            char chk_buf[MAX_VAL_LEN] = {0};
+            const char* start = p->token_start;
+            int paren_depth = 1;
+            while (p->kind != TK_END && paren_depth > 0) {
+                if (p->kind == TK_LP) paren_depth++;
+                else if (p->kind == TK_RP) {
+                    paren_depth--;
+                    if (paren_depth == 0) break;
+                }
+                scan_next_token(p);
+            }
+            const char* end = p->token_start;
+            size_t len = (size_t)(end - start);
+            while (len > 0 && is_sql_whitespace(start[len - 1])) len--;
+            if (len >= sizeof(chk_buf)) len = sizeof(chk_buf) - 1;
+            memcpy(chk_buf, start, len);
+            chk_buf[len] = '\0';
+            if (!consume_token(p, TK_RP)) return false;
+            int target_col = 0;
+            for (int c = 0; c < table->col_count; c++) {
+                if (strstr(chk_buf, table->columns[c].name)) {
+                    target_col = c;
+                    break;
+                }
+            }
+            table->columns[target_col].has_check = true;
+            snprintf(table->columns[target_col].check_expr, sizeof(table->columns[target_col].check_expr), "%s", chk_buf);
+            if (cname[0]) memcpy(table->columns[target_col].constraint_name, cname, MAX_NAME_LEN);
         } else {
             if (table->col_count == MAX_COLUMNS) return false;
             ColumnDef* c = &table->columns[table->col_count];
@@ -564,6 +614,44 @@ bool execute_alter_table(Parser* p, Database* db) {
                     !parse_identifier(p, c->ref_column) || !consume_token(p, TK_RP)) return false;
                 if (!parse_fk_actions(p, c) || !consume_statement_end(p)) return false;
                 memcpy(c->constraint_name, cname, MAX_NAME_LEN);
+                return true;
+            } else if (consume_keyword(p, "CHECK")) {
+                if (!consume_token(p, TK_LP)) return false;
+                char chk_buf[MAX_VAL_LEN] = {0};
+                const char* start = p->token_start;
+                int paren_depth = 1;
+                while (p->kind != TK_END && paren_depth > 0) {
+                    if (p->kind == TK_LP) paren_depth++;
+                    else if (p->kind == TK_RP) {
+                        paren_depth--;
+                        if (paren_depth == 0) break;
+                    }
+                    scan_next_token(p);
+                }
+                const char* end = p->token_start;
+                size_t len = (size_t)(end - start);
+                while (len > 0 && is_sql_whitespace(start[len - 1])) len--;
+                if (len >= sizeof(chk_buf)) len = sizeof(chk_buf) - 1;
+                memcpy(chk_buf, start, len);
+                chk_buf[len] = '\0';
+                if (!consume_token(p, TK_RP) || !consume_statement_end(p)) return false;
+                int target_col = 0;
+                for (int c = 0; c < table->col_count; c++) {
+                    if (strstr(chk_buf, table->columns[c].name)) {
+                        target_col = c;
+                        break;
+                    }
+                }
+                table->columns[target_col].has_check = true;
+                snprintf(table->columns[target_col].check_expr, sizeof(table->columns[target_col].check_expr), "%s", chk_buf);
+                if (cname[0]) memcpy(table->columns[target_col].constraint_name, cname, MAX_NAME_LEN);
+                for (int r = 0; r < table->row_count; r++) {
+                    if (!validate_row_check_constraints(table, &table->rows[r])) {
+                        table->columns[target_col].has_check = false;
+                        table->columns[target_col].check_expr[0] = '\0';
+                        return false;
+                    }
+                }
                 return true;
             }
             return false;
@@ -843,6 +931,9 @@ Table* resolve_statement_table(Parser* p, Database* db) {
         snprintf(name, sizeof(name), "%s", subname);
     }
     int t = find_table_index(db, name);
-    if (t < 0) { report_table_not_found(db, name); return NULL; }
+    if (t < 0) {
+        report_table_not_found(db, name);
+        return NULL;
+    }
     return &db->tables[t];
 }

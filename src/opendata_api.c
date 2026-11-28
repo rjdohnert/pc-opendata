@@ -173,22 +173,25 @@ bool opendata_bind_text(OpendataStmt* stmt, int param_idx, const char* str) {
 }
 
 bool opendata_bind_vector(OpendataStmt* stmt, int param_idx, const float* vec, int dim) {
-    if (!stmt || param_idx < 1 || param_idx > stmt->param_count || !vec || dim < 1 || dim > 64) return false;
+    if (!stmt || param_idx < 1 || param_idx > stmt->param_count || !vec || dim < 1 || dim > VECTOR_MAX_DIM) return false;
     int idx = param_idx - 1;
     char* p = stmt->bound_params[idx].text;
     size_t cap = sizeof(stmt->bound_params[idx].text);
     size_t off = 0;
     p[off++] = '[';
     for (int i = 0; i < dim; i++) {
-        if (i > 0 && off < cap - 1) p[off++] = ',';
+        if (i > 0) {
+            if (off + 1 >= cap) return false;
+            p[off++] = ',';
+        }
         int n = snprintf(p + off, cap - off, "%g", (double)vec[i]);
         if (n < 0 || (size_t)n >= cap - off) {
             return false;
         }
         off += (size_t)n;
-        if (off >= cap - 2) break;
     }
-    if (off < cap - 1) p[off++] = ']';
+    if (off + 1 >= cap) return false;
+    p[off++] = ']';
     p[off] = '\0';
     stmt->bound_params[idx].is_null = false;
     stmt->is_bound[idx] = true;

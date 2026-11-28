@@ -780,7 +780,9 @@ static void execute_wire_query_internal(WireClient* c, const char* sql, bool emi
     g_network_user[0] = '\0';
     g_network_user_role = 0;
     g_network_tls_active = false;
-    g_wire_transaction_owner = g_pending ? c->session_id : 0;
+    if (g_wire_transaction_owner == c->session_id || !g_wire_transaction_owner) {
+        g_wire_transaction_owner = g_pending ? c->session_id : 0;
+    }
     if (!g_pending) {
         lock_manager_release_session(c->session_id);
         c->tx.state = TX_STATE_IDLE;
@@ -877,8 +879,14 @@ static void process_pg_parse(WireClient* c, const unsigned char* p, size_t body_
     const void* null_query = memchr(query, 0, rem);
     if (!null_query) { wire_error(c, "malformed Parse query"); return; }
     size_t query_len = (size_t)((const unsigned char*)null_query - (const unsigned char*)query);
-    (void)query_len;
-
+    if (stmt_name_len >= sizeof(c->stmts[0].name)) {
+        wire_error(c, "prepared statement name exceeds maximum supported length");
+        return;
+    }
+    if (query_len >= sizeof(c->stmts[0].query)) {
+        wire_error(c, "prepared statement query exceeds maximum supported length");
+        return;
+    }
     PreparedStatement* stmt = alloc_prepared_stmt(c, stmt_name);
     snprintf(stmt->query, sizeof(stmt->query), "%s", query);
     pg_header(c, '1', 0); /* ParseComplete */
@@ -909,7 +917,7 @@ static void process_pg_bind(WireClient* c, const unsigned char* p, size_t body_l
     const void* null_portal = memchr(p, 0, body_len);
     if (!null_portal) { wire_error(c, "malformed Bind portal name"); return; }
     size_t portal_name_len = (size_t)((const unsigned char*)null_portal - p);
-    if (portal_name_len + 1 >= body_len) { wire_error(c, "malformed Bind portal name"); return; }
+    if (portal_name_len + 1 >= body_len || portal_name_len >= sizeof(c->portals[0].name)) { wire_error(c, "malformed or oversized Bind portal name"); return; }
     const char* portal_name = (const char*)p;
 
     const char* stmt_name = (const char*)p + portal_name_len + 1;
@@ -917,6 +925,7 @@ static void process_pg_bind(WireClient* c, const unsigned char* p, size_t body_l
     const void* null_stmt = memchr(stmt_name, 0, rem_after_portal);
     if (!null_stmt) { wire_error(c, "malformed Bind statement name"); return; }
     size_t stmt_name_len = (size_t)((const unsigned char*)null_stmt - (const unsigned char*)stmt_name);
+    if (stmt_name_len >= sizeof(c->stmts[0].name)) { wire_error(c, "malformed or oversized Bind statement name"); return; }
     size_t off = portal_name_len + 1 + stmt_name_len + 1;
     if (off + 2 > body_len) { wire_error(c, "malformed Bind format count"); return; }
 

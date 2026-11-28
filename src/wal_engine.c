@@ -171,11 +171,44 @@ bool wal_recover_and_replay_to_timestamp(int db_fd, BufferPool* bp, uint32_t tar
     uint8_t buffer[PAGE_SIZE];
     bool ok = true;
 
+    /* Pass 1: Analysis pass - identify committed transactions and validate stream */
+    uint32_t committed_txs[4096];
+    int commit_count = 0;
+    bool has_commit_records = false;
+    uint32_t last_commit_lsn = 0;
+
     while (fread(&hdr, sizeof(hdr), 1, file) == 1) {
         if (hdr.magic != WAL_MAGIC) { ok = false; break; }
         if (hdr.length > PAGE_SIZE) { ok = false; break; }
         if (target_timestamp > 0 && hdr.reserved > target_timestamp) {
-            /* Point-in-time recovery limit reached */
+            break;
+        }
+        if (hdr.length > 0) {
+            if (fread(buffer, 1, hdr.length, file) != hdr.length) { ok = false; break; }
+            if (wal_record_crc32(&hdr, buffer, hdr.length) != hdr.crc32) { ok = false; break; }
+        }
+        if (hdr.op == WAL_OP_COMMIT) {
+            has_commit_records = true;
+            last_commit_lsn = hdr.lsn;
+            if (hdr.tx_id > 0 && commit_count < (int)(sizeof(committed_txs) / sizeof(committed_txs[0]))) {
+                committed_txs[commit_count++] = hdr.tx_id;
+            }
+        }
+    }
+
+    if (!ok && !has_commit_records) {
+        fclose(file);
+        return false;
+    }
+
+    /* Pass 2: Redo pass - apply only validated, committed page deltas */
+    fseek(file, 0, SEEK_SET);
+    ok = true;
+
+    while (fread(&hdr, sizeof(hdr), 1, file) == 1) {
+        if (hdr.magic != WAL_MAGIC) { ok = false; break; }
+        if (hdr.length > PAGE_SIZE) { ok = false; break; }
+        if (target_timestamp > 0 && hdr.reserved > target_timestamp) {
             break;
         }
         if (hdr.length > 0) {
@@ -183,13 +216,32 @@ bool wal_recover_and_replay_to_timestamp(int db_fd, BufferPool* bp, uint32_t tar
             if (wal_record_crc32(&hdr, buffer, hdr.length) != hdr.crc32) { ok = false; break; }
         }
         if (hdr.op == WAL_OP_PAGE_DELTA) {
-            uint8_t* page = buffer_pool_fetch(bp, db_fd, hdr.page_id, true);
-            if (!page) { ok = false; break; }
-            if ((size_t)hdr.page_offset + hdr.length <= PAGE_SIZE) {
-                memcpy(page + hdr.page_offset, buffer, hdr.length);
-                buffer_pool_unpin(bp, hdr.page_id, true);
-            } else {
-                buffer_pool_unpin(bp, hdr.page_id, false);
+            /* If transaction commits exist in WAL, only replay deltas from committed tx or before last commit */
+            bool should_apply = true;
+            if (has_commit_records) {
+                if (hdr.tx_id > 0) {
+                    should_apply = false;
+                    for (int i = 0; i < commit_count; i++) {
+                        if (committed_txs[i] == hdr.tx_id) {
+                            should_apply = true;
+                            break;
+                        }
+                    }
+                } else if (last_commit_lsn > 0 && hdr.lsn > last_commit_lsn) {
+                    /* Uncommitted tail delta orphaned after last commit */
+                    should_apply = false;
+                }
+            }
+
+            if (should_apply) {
+                uint8_t* page = buffer_pool_fetch(bp, db_fd, hdr.page_id, true);
+                if (!page) { ok = false; break; }
+                if ((size_t)hdr.page_offset + hdr.length <= PAGE_SIZE) {
+                    memcpy(page + hdr.page_offset, buffer, hdr.length);
+                    buffer_pool_unpin(bp, hdr.page_id, true);
+                } else {
+                    buffer_pool_unpin(bp, hdr.page_id, false);
+                }
             }
         }
     }

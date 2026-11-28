@@ -26,6 +26,30 @@ static bool cascade_delete_parent_value(Database* db, const char* parent_tbl, co
 static bool cascade_update_parent_value(Database* db, const char* parent_tbl, const char* parent_col, const Value* old_val, const Value* new_val, int depth);
 static bool db_has_cascading_cycle(Database* db);
 
+bool validate_row_check_constraints(const Table* table, const Row* row) {
+    if (!table || !row) return true;
+    for (int c = 0; c < table->col_count; c++) {
+        if (!table->columns[c].has_check || !table->columns[c].check_expr[0]) continue;
+        Scope scope = {0};
+        scope.tables[0] = (Table*)table;
+        scope.rows[0] = row;
+        snprintf(scope.aliases[0], sizeof(scope.aliases[0]), "%s", table->name);
+        scope.count = 1;
+        char where_buf[MAX_VAL_LEN + 16];
+        snprintf(where_buf, sizeof(where_buf), "WHERE %s", table->columns[c].check_expr);
+        Parser cp = {0};
+        cp.cursor = where_buf;
+        scan_next_token(&cp);
+        Filter filter = {0};
+        if (!parse_where_clause(&cp, &scope, &filter)) continue;
+        if (!evaluate_where_clause(&scope, &filter)) {
+            return report_database_error("check constraint violation on %s (%s)",
+                                          table->name, table->columns[c].check_expr);
+        }
+    }
+    return true;
+}
+
 static bool parse_upsert_operand(Parser* p, const Table* table, int target_col,
                                  UpsertOperandKind* out_kind, Value* out_lit, int* out_col) {
     memset(out_lit, 0, sizeof(*out_lit));
@@ -413,6 +437,10 @@ bool execute_insert_row(Parser* p, Database* db, int* inserted) {
                 free(upsert_assigns); free(batch);
                 return false;
             }
+            if (!validate_row_check_constraints(table, candidate)) {
+                free(upsert_assigns); free(batch);
+                return false;
+            }
             if (table->engine_type == ENGINE_DISK) {
                 uint8_t slotted_buf[PAGE_SIZE];
                 encode_slotted_row(table->columns, table->col_count, candidate, slotted_buf, sizeof(slotted_buf));
@@ -428,6 +456,9 @@ bool execute_insert_row(Parser* p, Database* db, int* inserted) {
     free(upsert_assigns);
     free(batch);
     rebuild_secondary_indexes(db);
+    if (*inserted > 0) {
+        fire_table_triggers(db, table->name, TRIGGER_TIME_AFTER, TRIGGER_EVENT_INSERT);
+    }
     return true;
 }
 
@@ -595,6 +626,10 @@ bool execute_update_or_delete(Parser* p, Database* db, bool deleting, int* affec
                 }
                 table->rows[r].values[c] = new_val;
             }
+            if (!validate_row_check_constraints(table, &table->rows[r])) {
+                free(filter); free(assignment_values);
+                return false;
+            }
             if (table->part_type == PART_RANGE && get_row_partition(table, &table->rows[r]) < 0) {
                 free(filter); free(assignment_values);
                 return report_database_error("updated partition key value is outside all defined range partitions for table %s", table->name);
@@ -606,6 +641,10 @@ bool execute_update_or_delete(Parser* p, Database* db, bool deleting, int* affec
     free(filter);
     free(assignment_values);
     rebuild_secondary_indexes(db);
+    if (*affected > 0) {
+        fire_table_triggers(db, table->name, TRIGGER_TIME_AFTER,
+                            deleting ? TRIGGER_EVENT_DELETE : TRIGGER_EVENT_UPDATE);
+    }
     return true;
 }
 

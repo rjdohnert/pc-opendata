@@ -220,9 +220,9 @@ static bool authenticate_ldap_user(const char* username, const char* password, U
 
     *out_role = USER_ROLE_READ_ONLY;
     if (g_ldap_admin_group[0]) {
-        char safe_dn[512];
+        char safe_dn[1536];
         escape_ldap_filter(user_dn, safe_dn, sizeof(safe_dn));
-        char filter[1024];
+        char filter[2048];
         snprintf(filter, sizeof(filter), "(&(member=%s)(cn=%s))", safe_dn, g_ldap_admin_group);
         LDAPMessage* msg = NULL;
         if (ldap_search_sA(ld, g_ldap_base_dn, LDAP_SCOPE_SUBTREE, filter, NULL, 0, &msg) == LDAP_SUCCESS) {
@@ -260,9 +260,9 @@ static bool authenticate_ldap_user(const char* username, const char* password, U
 
     *out_role = USER_ROLE_READ_ONLY;
     if (g_ldap_admin_group[0]) {
-        char safe_dn[512];
+        char safe_dn[1536];
         escape_ldap_filter(user_dn, safe_dn, sizeof(safe_dn));
-        char filter[1024];
+        char filter[2048];
         snprintf(filter, sizeof(filter), "(&(member=%s)(cn=%s))", safe_dn, g_ldap_admin_group);
         LDAPMessage* msg = NULL;
         if (ldap_search_ext_s(ld, g_ldap_base_dn, LDAP_SCOPE_SUBTREE, filter, NULL, 0, NULL, NULL, &tv, 0, &msg) == LDAP_SUCCESS) {

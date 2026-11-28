@@ -697,24 +697,202 @@ ON CONFLICT (emp_id) DO UPDATE SET
     full_name = EXCLUDED.full_name;
 ```
 
-### Advanced Querying, Window Functions & Joins
+### Advanced Querying, Window Functions, Joins & Set Operations
+
+#### Complete Set Operations (UNION, INTERSECT, EXCEPT)
+Combine query results across queries with equal projection arity:
 ```sql
--- Analytical Window Functions: ROW_NUMBER() and RANK()
-SELECT full_name, salary, 
-       ROW_NUMBER() OVER (ORDER BY salary DESC) AS salary_rank,
-       RANK() OVER (ORDER BY salary DESC) AS tie_rank
-FROM employees;
+-- Union with automatic deduplication
+SELECT emp_id FROM engineering_staff UNION SELECT emp_id FROM contractor_staff;
 
--- Correlated Subqueries: WHERE [NOT] EXISTS
-SELECT dept_name FROM departments d
-WHERE EXISTS (
-    SELECT 1 FROM employees e WHERE e.dept_id = d.dept_id AND e.salary > 150000
-);
+-- Union all (preserves duplicate rows)
+SELECT dept_id FROM departments UNION ALL SELECT dept_id FROM archive_departments;
 
--- Inner and Outer Joins
+-- Intersect: returns only rows present in both result sets
+SELECT skill FROM dev_skills INTERSECT SELECT skill FROM required_skills;
+
+-- Except / Minus: returns rows in first query that do not exist in second query
+SELECT account_id FROM active_accounts EXCEPT SELECT account_id FROM suspended_accounts;
+```
+
+#### Symmetric Joins & Full Outer Joins
+```sql
+-- Full Outer Join: includes matched pairs, left unmatched, and right unmatched rows
 SELECT e.full_name, e.salary, d.dept_name
 FROM employees e
-LEFT JOIN departments d ON e.dept_id = d.dept_id;
+FULL OUTER JOIN departments d ON e.dept_id = d.dept_id;
+
+-- Standard Left, Right, Inner, and Cross Joins
+SELECT e.full_name, d.dept_name FROM employees e LEFT JOIN departments d ON e.dept_id = d.dept_id;
+SELECT e.full_name, d.dept_name FROM employees e RIGHT JOIN departments d ON e.dept_id = d.dept_id;
+```
+
+#### Common Table Expressions & Recursive Queries
+```sql
+-- Standard CTE
+WITH dept_stats AS (
+    SELECT dept_id, AVG(salary) AS avg_sal FROM employees GROUP BY dept_id
+)
+SELECT d.dept_name, s.avg_sal 
+FROM departments d JOIN dept_stats s ON d.dept_id = s.dept_id;
+
+-- Recursive CTE syntax (WITH RECURSIVE)
+WITH RECURSIVE hierarchy AS (
+    SELECT emp_id, manager_id, full_name, 1 AS level FROM employees WHERE manager_id IS NULL
+)
+SELECT * FROM hierarchy;
+```
+
+#### Comprehensive Window Functions & Analytical Framing
+PC/OpenData supports the full standard suite of analytical window functions:
+* **Ranking**: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`
+* **Offset Navigation**: `LEAD(col [, offset [, default]])`, `LAG(col [, offset [, default]])`
+* **Distribution Bucketing**: `NTILE(buckets)`
+* **Moving Aggregates & Framing**: `SUM()`, `AVG()`, `COUNT()`, `MIN()`, `MAX()` with optional `ROWS BETWEEN ... PRECEDING AND ... FOLLOWING`
+
+```sql
+SELECT full_name, dept_id, salary,
+       -- Sequential and dense ranking
+       ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS seq,
+       DENSE_RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rk,
+       -- Offset values for lead and lag comparison
+       LAG(salary, 1, 0) OVER (PARTITION BY dept_id ORDER BY salary ASC) AS prev_sal,
+       LEAD(salary, 1, 0) OVER (PARTITION BY dept_id ORDER BY salary ASC) AS next_sal,
+       -- Quartile distribution
+       NTILE(4) OVER (ORDER BY salary ASC) AS quartile,
+       -- Running cumulative sum over partition
+       SUM(salary) OVER (PARTITION BY dept_id ORDER BY salary ASC 
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM employees;
+```
+
+### Database Triggers & In-Engine Automation
+PC/OpenData supports event-driven triggers to execute reactive SQL mutations:
+```sql
+-- Create an audit logging table
+CREATE TABLE audit_log (
+    action_msg VARCHAR2(100),
+    logged_at DATE
+);
+
+-- Define a trigger that executes automatically after row insertion
+CREATE TRIGGER tr_emp_audit 
+AFTER INSERT ON employees 
+FOR EACH ROW 
+BEGIN 
+    INSERT INTO audit_log VALUES ('New employee inserted', '2026-11-19 00:00:00'); 
+END;
+
+-- Inspect active triggers
+SHOW TRIGGERS [FROM employees];
+
+-- Remove a trigger
+DROP TRIGGER IF EXISTS tr_emp_audit;
+```
+
+### Built-in SQL Functions
+
+PC/OpenData SQL Server provides a rich library of high-performance built-in scalar functions for text processing, mathematical computation, temporal arithmetic, OS-native cryptographic hashing, UUID generation, and semi-structured JSON inspection. Built-in functions can be projected in `SELECT` lists (both table queries and FROM-less scalar queries) and used within `WHERE`, `ORDER BY`, and `GROUP BY` expressions.
+
+#### 1. String Manipulation Functions
+| Function | Description | Example |
+| :--- | :--- | :--- |
+| `UPPER(str)` | Converts text to uppercase. | `SELECT UPPER('opendata');` &rarr; `OPENDATA` |
+| `LOWER(str)` | Converts text to lowercase. | `SELECT LOWER('SQL Server');` &rarr; `sql server` |
+| `LENGTH(str)` / `LEN(str)` | Returns character count. | `SELECT LENGTH('hello');` &rarr; `5` |
+| `SUBSTR(str, start [, len])` | Extracts substring (1-based index). | `SELECT SUBSTR('database', 1, 4);` &rarr; `data` |
+| `LEFT(str, n)` | Extracts the first $n$ characters. | `SELECT LEFT('Engine', 3);` &rarr; `Eng` |
+| `RIGHT(str, n)` | Extracts the last $n$ characters. | `SELECT RIGHT('Engine', 3);` &rarr; `ine` |
+| `TRIM(str)` | Strips leading and trailing whitespace. | `SELECT TRIM('  trimmed  ');` &rarr; `trimmed` |
+| `LTRIM(str)` / `RTRIM(str)` | Strips leading or trailing whitespace. | `SELECT LTRIM('  hello');` &rarr; `hello` |
+| `REPLACE(str, search, rep)` | Replaces occurrences of `search` with `rep`. | `SELECT REPLACE('192.168.1.1', '.', '-');` |
+| `LPAD(str, len [, pad])` | Pads string on left to target length. | `SELECT LPAD('42', 5, '0');` &rarr; `00042` |
+| `RPAD(str, len [, pad])` | Pads string on right to target length. | `SELECT RPAD('Open', 8, '.');` &rarr; `Open....` |
+| `INSTR(str, substr)` / `STRPOS` | 1-based index of substring (0 if absent). | `SELECT INSTR('corporate', 'or');` &rarr; `2` |
+| `INITCAP(str)` | Capitalizes first letter of each word. | `SELECT INITCAP('john doe');` &rarr; `John Doe` |
+| `SPLIT_PART(str, delim, idx)` | Splits by delimiter and returns $n$-th token. | `SELECT SPLIT_PART('a/b/c', '/', 2);` &rarr; `b` |
+| `REPEAT(str, n)` / `REPLICATE` | Repeats text string $n$ times. | `SELECT REPEAT('*', 5);` &rarr; `*****` |
+| `CONCAT(a, b)` | Concatenates two string values. | `SELECT CONCAT('Hello, ', name) FROM users;` |
+| `COALESCE(a, b, ...)` | Returns first non-NULL argument. | `SELECT COALESCE(alt_phone, phone, 'N/A');` |
+| `NULLIF(a, b)` | Returns NULL if $a = b$, otherwise $a$. | `SELECT NULLIF(status, 'UNKNOWN');` |
+
+#### 2. Mathematical & Numeric Functions
+| Function | Description | Example |
+| :--- | :--- | :--- |
+| `ABS(x)` | Absolute value of $x$. | `SELECT ABS(-42.5);` &rarr; `42.5` |
+| `ROUND(x [, decimals])` | Rounds to nearest whole or decimal digits. | `SELECT ROUND(3.14159, 2);` &rarr; `3.14` |
+| `CEIL(x)` / `CEILING(x)` | Smallest integer $\ge x$. | `SELECT CEIL(4.2);` &rarr; `5` |
+| `FLOOR(x)` | Largest integer $\le x$. | `SELECT FLOOR(4.8);` &rarr; `4` |
+| `SQRT(x)` | Square root ($\sqrt{x}$). | `SELECT SQRT(64.0);` &rarr; `8.0` |
+| `POWER(b, e)` / `POW(b, e)` | Base $b$ raised to exponent $e$ ($b^e$). | `SELECT POWER(2, 8);` &rarr; `256` |
+| `EXP(x)` | Natural exponential ($e^x$). | `SELECT EXP(1.0);` &rarr; `2.718282` |
+| `LN(x)` / `LOG(x)` | Natural logarithm ($\ln x$). | `SELECT LN(2.7182818);` &rarr; `1.0` |
+| `LOG10(x)` | Base-10 logarithm ($\log_{10} x$). | `SELECT LOG10(1000);` &rarr; `3.0` |
+| `SIGN(x)` | Sign indicator (`1` if $> 0$, `-1` if $< 0$, `0`). | `SELECT SIGN(-15.4);` &rarr; `-1` |
+| `MOD(n, d)` | Remainder of division ($n \pmod d$). | `SELECT MOD(17, 5);` &rarr; `2` |
+
+#### 3. Date & Time Functions
+Temporal functions support standard ISO 8601 timestamps (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`) and standard date units (`YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`):
+
+| Function | Description | Example |
+| :--- | :--- | :--- |
+| `NOW()` / `CURRENT_TIMESTAMP` | Returns current date and time. | `SELECT NOW();` &rarr; `2026-11-22 03:00:00` |
+| `CURRENT_DATE` | Returns current calendar date. | `SELECT CURRENT_DATE;` &rarr; `2026-11-22` |
+| `CURRENT_TIME` | Returns current time of day. | `SELECT CURRENT_TIME;` &rarr; `03:00:00` |
+| `DATEADD(unit, n, date)` | Adds integer interval $n$ to a date. | `SELECT DATEADD(DAY, 7, '2026-01-01');` &rarr; `2026-01-08 00:00:00` |
+| `DATEDIFF(unit, d1, d2)` | Calculates difference ($d_2 - d_1$) in unit. | `SELECT DATEDIFF(DAY, '2026-01-01', '2026-01-10');` &rarr; `9` |
+| `DATE_TRUNC(unit, date)` | Truncates timestamp to interval boundary. | `SELECT DATE_TRUNC(MONTH, '2026-05-18 14:30:00');` &rarr; `2026-05-01 00:00:00` |
+| `DATEPART(unit, date)` / `EXTRACT` | Extracts integer temporal component. | `SELECT DATEPART(YEAR, '2026-05-18');` &rarr; `2026` |
+
+```sql
+-- Examples of temporal arithmetic and reporting
+SELECT full_name,
+       DATEPART(YEAR, hire_date) AS hire_year,
+       DATEDIFF(DAY, hire_date, NOW()) AS tenure_days,
+       DATEADD(YEAR, 1, hire_date) AS anniversary_date
+FROM employees;
+```
+
+#### 4. Cryptographic, Hashing & UUID Functions
+PC/OpenData features native OS cryptographic integrations (Windows BCrypt / CNG and POSIX OpenSSL `libcrypto`) with zero third-party dependencies:
+
+| Function | Description | Example |
+| :--- | :--- | :--- |
+| `GEN_RANDOM_UUID()` / `UUID()` | Generates a random RFC 4122 v4 UUID. | `SELECT GEN_RANDOM_UUID();` &rarr; `3f2b4c10-...` |
+| `MD5(str)` | Computes 128-bit MD5 digest (32 hex characters). | `SELECT MD5('secret');` &rarr; `5ebe2294ecd0e0f08eab7690d2a6ee69` |
+| `SHA256(str)` / `SHA2(str)` | Computes 256-bit SHA-256 digest (64 hex chars). | `SELECT SHA256('password');` &rarr; `5e884898da28...` |
+| `RANDOM()` / `RAND()` | Returns pseudo-random float $[0.0, 1.0)$. | `SELECT RANDOM();` &rarr; `0.749214` |
+
+```sql
+-- Generating unique keys and hashed tokens
+CREATE TABLE api_keys (
+    key_id VARCHAR2(36) PRIMARY KEY,
+    user_name VARCHAR2(50),
+    secret_hash VARCHAR2(64)
+);
+
+INSERT INTO api_keys VALUES (
+    GEN_RANDOM_UUID(),
+    'service_worker',
+    SHA256('super-secret-token')
+);
+```
+
+#### 5. JSON Semi-Structured Functions
+| Function | Description | Example |
+| :--- | :--- | :--- |
+| `JSON_VALID(str)` | Returns `1` if valid JSON, `0` if invalid. | `SELECT JSON_VALID('{"status": "ok"}');` &rarr; `1` |
+| `JSON_ARRAY_LENGTH(col [, path])` | Returns number of elements in JSON array. | `SELECT JSON_ARRAY_LENGTH('[10, 20, 30]');` &rarr; `3` |
+| `JSON_VALUE(col, path)` | Extracts scalar text value at key/path. | `SELECT JSON_VALUE('{"name": "Ada"}', 'name');` &rarr; `Ada` |
+| `JSON_EXTRACT(col, path)` | Extracts JSON fragment or sub-object. | `SELECT JSON_EXTRACT(metadata, 'tags');` |
+| `col->'key'` / `col->>'key'` | Arrow operators for JSON / unquoted text. | `SELECT payload->>'user_id' FROM events;` |
+
+```sql
+-- Validate incoming payloads and filter by array length
+SELECT event_id, payload->>'event_type' AS event_name
+FROM inbound_events
+WHERE JSON_VALID(payload) = 1
+  AND JSON_ARRAY_LENGTH(payload, 'recipients') > 0;
 ```
 
 ---
@@ -947,9 +1125,11 @@ SET FORMAT VERTICAL;     -- Expanded vertical record cards (Postgres \x style)
 SET FORMAT TABLE;        -- Clean ASCII aligned table (default interactive)
 SET FORMAT TSV;          -- Tab-separated values (ideal for piping)
 SET FORMAT JSON;         -- Pretty-printed JSON array
+SET FORMAT JSONL;        -- JSON Lines (NDJSON, one JSON record per line)
+SET FORMAT HTML;         -- Standalone HTML <table> structure for reporting
 SET FORMAT CSV;          -- Comma-separated values
 ```
-*(You can also use dot commands like `.mode box`, `.mode markdown`, `.mode vertical`, `.mode json`, or `.mode csv`)*.
+*(You can also use dot commands like `.mode box`, `.mode markdown`, `.mode vertical`, `.mode json`, `.mode jsonl`, `.mode html`, or `.mode csv`, or CLI `--format jsonl|html`)*.
 
 ### "Did You Mean?" Diagnostics & Syntax Carets
 When a table or column name typo occurs, PC/OpenData uses Levenshtein distance matching to suggest the intended object:
@@ -1054,7 +1234,7 @@ IRIS 'migration.sql';
 * **`Ctrl+T`**: **Execute SQL buffer immediately** in the database engine.
 * **`Ctrl+X`**: Exit IRIS editor.
 
-### Diagnostics & Performance Benchmarking
+### Diagnostics, Execution Profiling & Static Linting
 ```sql
 -- Benchmark a query over N iterations and report latency & QPS
 BENCHMARK 100 SELECT * FROM employees WHERE salary > 100000;
@@ -1062,14 +1242,34 @@ BENCHMARK 100 SELECT * FROM employees WHERE salary > 100000;
 -- Live Watch: Execute query repeatedly at set intervals
 WATCH INTERVAL 2 COUNT 5 SELECT COUNT(*) FROM orders;
 
--- Cost-Based Optimizer (CBO) Explain Plan
+-- Cost-Based Optimizer (CBO) Explain Plan (Estimated cost and scan strategy)
 EXPLAIN SELECT * FROM employees WHERE salary > 150000;
+
+-- EXPLAIN ANALYZE: Execute query and report actual execution plan, timing, and actual row counts
+EXPLAIN ANALYZE SELECT d.name, COUNT(e.id) FROM dept d JOIN emp e ON d.id = e.dept_id GROUP BY d.name;
+
+-- EXPLAIN CHECK: Static syntax & catalog schema semantic verification without execution
+EXPLAIN CHECK SELECT id, username FROM users WHERE status = 'ACTIVE';
+
+-- Execution Profiling & Phase Latencies
+SET STATS ON;
+SELECT COUNT(*) FROM large_orders WHERE total > 500;
+SHOW PROFILE;
+-- Outputs: Parse Time, Optimization Time, Storage Engine Execution Time, and Result Rendering Time
+SET STATS OFF;
 
 -- Reverse-engineer schema DDL
 SHOW CREATE TABLE employees;
 
 -- Compare active schema against another database file
 DIFF SCHEMA 'staging.pcod';
+```
+
+#### CI/CD Static SQL Validation (`--check-sql`)
+Validate SQL statements inside CI/CD pipelines without connecting to a running server:
+```bash
+# Exits with return code 0 on valid syntax & catalog schema, 1 on error
+opendata --check-sql "SELECT id, email FROM accounts WHERE active = 1;"
 ```
 
 ### Active Session Management
@@ -1084,6 +1284,85 @@ KILL SESSION 2;
 
 -- Zero-downtime hot-patch restart of a running server (ADMIN over the network)
 RESTART;
+```
+
+### Batch Scripting, Substitution Variables & Automation
+PC/OpenData SQL Server provides powerful script execution features for DevOps, DBAs, and CI/CD pipelines:
+
+#### Fail-Fast Script Execution (`ON_ERROR_STOP`)
+Prevent cascading partial migrations and script corruption by halting immediately on statement failure:
+```bash
+# Via command-line flag
+opendata production.pcod --on-error-stop -e "SOURCE 'migrate.sql';"
+```
+Or interactively inside scripts:
+```sql
+SET ON_ERROR_STOP ON;
+```
+
+#### Session Variables & Substitution
+Define session-scoped substitution variables using psql-style `\set` or Oracle-style `DEFINE`:
+```sql
+\set env = 'PRODUCTION'
+DEFINE target_dept = 'FINANCE';
+
+-- Substitute within queries:
+-- :'var' expands to SQL quoted string literal ('FINANCE')
+-- :var, &var, @var expands to verbatim text
+SELECT * FROM departments WHERE name = :'target_dept';
+SELECT * FROM employees WHERE dept = &target_dept;
+```
+
+#### Script Control Flow & Logging
+Execute conditional logic and emit progress banners directly in SQL scripts:
+```sql
+\echo === Starting Database Deployment ===
+PROMPT Verifying environment configuration...
+
+\if :'env' == 'PRODUCTION'
+    \echo Applying production indexing safeguards...
+    CREATE INDEX IF NOT EXISTS idx_emp_salary ON employees (salary);
+\else
+    \echo Development sandbox mode active.
+\endif
+
+\echo === Deployment Complete ===
+```
+
+#### SQL Pretty-Printing (`FORMAT`)
+Format unaligned or dense SQL queries directly in the shell:
+```sql
+FORMAT select id,name,salary from employees where salary>50000 order by salary desc;
+-- Formats into aligned, multi-line uppercase keyword SQL
+```
+
+### Schema Migrations & ANSI Information Schema
+
+#### Automated Migrations (`MIGRATE UP` & `MIGRATE STATUS`)
+Manage versioned database schema migrations with automated tracking in the `_SCHEMA_MIGRATIONS` table:
+```sql
+-- Apply all pending .sql scripts from migrations/ directory in lexical order
+MIGRATE UP 'migrations';
+
+-- Inspect applied migrations, timestamps, and execution history
+MIGRATE STATUS;
+```
+
+#### Standard ANSI Information Schema Virtual Tables
+Query standard ANSI `information_schema` views for cross-database schema introspection:
+```sql
+-- List tables and schemas
+SELECT table_schema, table_name, table_type 
+FROM information_schema.tables;
+
+-- Discover columns, data types, ordinal positions, and nullability
+SELECT column_name, data_type, is_nullable 
+FROM information_schema.columns 
+WHERE table_name = 'EMPLOYEES';
+
+-- Inspect registered views and SQL definitions
+SELECT table_name, view_definition 
+FROM information_schema.views;
 ```
 
 ### Batch Scripting & Spooling
@@ -1765,6 +2044,12 @@ main().catch(console.error);
 | `CREATE INDEX <name> ON <t>(<c>)` | DDL | Build an ordered secondary B+ Tree index. |
 | `CREATE INDEX <name> ON <t> USING HNSW (<col>)` | Vector | Build an HNSW index graph for fast approximate nearest neighbor (ANN) search. |
 | `ROW_NUMBER() / RANK() / DENSE_RANK() OVER (...)` | Query | SQL window analytical functions across partitions and sorted windows. |
+| `REPLACE / LPAD / RPAD / INSTR / SPLIT_PART / ...` | Functions | Rich string functions (REPLACE, LPAD, RPAD, INSTR, LEFT, RIGHT, INITCAP, SPLIT_PART, REPEAT). |
+| `SQRT / POWER / EXP / LN / LOG10 / SIGN` | Functions | Standard mathematical, exponential, and logarithmic functions. |
+| `DATEADD / DATEDIFF / DATE_TRUNC / DATEPART` | Functions | Temporal arithmetic and interval manipulation across standard date units. |
+| `GEN_RANDOM_UUID() / UUID()` | Functions | Cryptographically random RFC 4122 v4 UUID generator. |
+| `MD5() / SHA256() / SHA2()` | Functions | OS-native cryptographic message digest hashes (32/64 hex characters). |
+| `JSON_VALID() / JSON_ARRAY_LENGTH()` | JSON | Validate JSON document syntax and measure array lengths. |
 | `col->'path' / col->>'path' / JSON_VALUE()` | JSON | Extract structured JSON elements or scalar string values. |
 | `INSERT ... ON CONFLICT DO UPDATE`| DML | Atomic upsert with excluded expression updates. |
 | `<=>` and `<->` | Vector | Cosine and Euclidean L2 distance operators. |
@@ -1777,7 +2062,27 @@ main().catch(console.error);
 | `ALTER TABLE ... MODIFY [COLUMN]` | DDL | Alter existing column data type and nullability constraints. |
 | `DRYRUN / TEST <statement>` | Safety | Simulate destructive statement and preview impact without modifying database file. |
 | `SET CONFIRM ON\|OFF` | Safety | Toggle interactive confirmation and dry-run prompts for destructive commands. |
-| `SET FORMAT BOX\|MARKDOWN\|VERTICAL` | Shell | Switch query result rendering between Box, Markdown, Vertical, and Table. |
+| `SET FORMAT BOX\|MARKDOWN\|VERTICAL\|JSONL\|HTML` | Shell | Switch query result rendering (supports Box, Markdown, Vertical, Table, TSV, JSON, JSONL, HTML). |
+| `EXPLAIN ANALYZE <sql>` | Diagnostics | Execute query and output plan tree with microsecond timing and actual row counts. |
+| `EXPLAIN CHECK <sql>` | Diagnostics | Validate SQL syntax and semantic catalog schema without executing. |
+| `opendata --check-sql "<sql>"` | CI/CD | Command-line static query validation (exits 0 on valid, 1 on error). |
+| `opendata --on-error-stop` | Scripting | Command-line flag to halt script execution on first statement failure. |
+| `SET ON_ERROR_STOP ON\|OFF` | Scripting | Halt batch script execution immediately on error. |
+| `\set <var> = <val>` / `DEFINE` | Scripting | Define session substitution variables (expanded as `:'var'`, `&var`, `@var`). |
+| `\if <cond> ... \else ... \endif` | Scripting | Conditional execution blocks inside SQL scripts. |
+| `\echo <text>` / `PROMPT <text>` | Scripting | Output execution log messages or banner headings. |
+| `FORMAT <sql>` | Developer | Format and pretty-print SQL query into aligned multi-line SQL. |
+| `SET STATS ON\|OFF` / `SHOW PROFILE` | Diagnostics | Profile execution phase latencies (parse, plan, execute, render). |
+| `MIGRATE UP ['<dir>']` | Migration | Apply pending versioned migration scripts and record in `_SCHEMA_MIGRATIONS`. |
+| `MIGRATE STATUS` | Migration | Display applied vs pending migration scripts with timestamps. |
+| `information_schema.tables/columns/views` | Catalog | Standard ANSI virtual metadata catalog tables. |
+| `UNION [ALL] / INTERSECT / EXCEPT / MINUS` | Query | Full ANSI set operations across compatible SELECT projections. |
+| `FULL [OUTER] JOIN` | Query | Symmetric full outer join emitting matched, left unmatched, and right unmatched rows. |
+| `WITH [RECURSIVE] <cte> AS (...)` | Query | Common Table Expressions and recursive hierarchical traversal queries. |
+| `LEAD / LAG / NTILE OVER (...)` | Query | Offset navigation and distribution bucket window functions. |
+| `CREATE TRIGGER ... BEGIN ... END;` | Automation | Create event-driven database trigger on INSERT/UPDATE/DELETE. |
+| `DROP TRIGGER [IF EXISTS] <name>` | Automation | Remove defined database trigger. |
+| `SHOW TRIGGERS [FROM <table>]` | Inspection | List active triggers, execution timings, target tables, and action SQL. |
 | `\dt` / `.tables` | Shell | List user tables. |
 | `\d [table]` / `.schema [table]` | Shell | Describe table schema. |
 | `\l` | Shell | List database files in the current folder. |

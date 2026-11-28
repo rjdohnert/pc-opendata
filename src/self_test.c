@@ -723,6 +723,57 @@ static bool run_suite_usability(void) {
     ST_CHECK(strcmp(opendata_column_text(stmt, 1), "100") == 0);
     opendata_finalize(stmt);
 
+    /* Test newly added built-in scalar functions */
+    stmt = opendata_prepare("SELECT REPLACE('foo-bar-baz', '-', ':'), LPAD('42', 5, '0'), RPAD('hi', 5, '.');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "foo:bar:baz") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "00042") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "hi...") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT INSTR('alphabet', 'pha'), LEFT('testing', 4), RIGHT('testing', 3), INITCAP('hello world'), SPLIT_PART('a/b/c', '/', 2), REPEAT('xy', 3);");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "3") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "test") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "ing") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 3), "Hello World") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 4), "b") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 5), "xyxyxy") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT SQRT(81), POWER(2, 8), LOG10(100), SIGN(-99), SIGN(99);");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "9") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "256") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "2") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 3), "-1") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 4), "1") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT UUID(), MD5('test'), SHA256('test');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    const char* uuid_str = opendata_column_text(stmt, 0);
+    ST_CHECK(uuid_str != NULL && strlen(uuid_str) == 36 && uuid_str[14] == '4');
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "098f6bcd4621d373cade4e832627b4f6") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT DATEADD('day', 5, '2026-01-01 00:00:00'), DATEDIFF('day', '2026-01-01 00:00:00', '2026-01-11 00:00:00'), DATE_TRUNC('month', '2026-11-22 15:30:00'), DATEPART('year', '2026-11-22 15:30:00'), EXTRACT(MONTH FROM '2026-11-22 15:30:00');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "2026-01-06 00:00:00") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "10") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "2026-11-01 00:00:00") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 3), "2026") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 4), "11") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT JSON_VALID('{\"key\": 123}'), JSON_VALID('not json'), JSON_ARRAY_LENGTH('[1, 2, 3, 4]');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "1") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "0") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "4") == 0);
+    opendata_finalize(stmt);
+
     ST_CHECK(opendata_exec("DROP TABLE IF EXISTS non_existent_table;"));
 
     ST_CHECK(opendata_exec("CREATE TABLE metrics (id NUMBER PRIMARY KEY, score NUMBER, emb VECTOR(3));"));
@@ -766,6 +817,25 @@ static bool run_suite_usability(void) {
 
     ST_CHECK(execute_console_statement("TEST DELETE FROM metrics;", &dummy_quit));
     ST_CHECK(g_db->tables[t_idx].row_count > 0);
+
+    /* Test shell improvements: timer, safemode, bookmarks, inspection, suggestions */
+    ST_CHECK(execute_console_statement(".timer on", &dummy_quit));
+    ST_CHECK(g_timing);
+    ST_CHECK(execute_console_statement(".timer off", &dummy_quit));
+    ST_CHECK(!g_timing);
+
+    ST_CHECK(execute_console_statement(".safemode off", &dummy_quit));
+    ST_CHECK(!g_confirm_destructive);
+    ST_CHECK(execute_console_statement(".safemode on", &dummy_quit));
+    ST_CHECK(g_confirm_destructive);
+
+    ST_CHECK(execute_console_statement(".save metric_chk SELECT id FROM metrics LIMIT 1;", &dummy_quit));
+    ST_CHECK(execute_console_statement(".bookmarks", &dummy_quit));
+    ST_CHECK(execute_console_statement(".run metric_chk", &dummy_quit));
+    ST_CHECK(execute_console_statement(".inspect METRICS", &dummy_quit));
+
+    const char* typo_match = suggest_table_name(g_db, "METRIX");
+    ST_CHECK(typo_match && strcmp(typo_match, "METRICS") == 0);
 
     opendata_close();
     selftest_remove_db_artifacts(db);
@@ -1322,7 +1392,7 @@ static bool run_suite_new_features(void) {
     snprintf(tbl->columns[1].name, sizeof(tbl->columns[1].name), "NAME");
     tbl->columns[1].type = TYPE_VARCHAR2; tbl->columns[1].size = 20;
     snprintf(tbl->columns[2].name, sizeof(tbl->columns[2].name), "SALARY");
-    tbl->columns[2].type = TYPE_NUMBER;
+    tbl->columns[2].type = TYPE_NUMBER; tbl->columns[2].size = 40;
 
     const char* depts[5] = {"HR", "HR", "HR", "IT", "IT"};
     const char* names[5] = {"Alice", "Bob", "Charlie", "Dave", "Eve"};
@@ -1350,6 +1420,171 @@ static bool run_suite_new_features(void) {
     ST_CHECK(cap.row_count == 5);
     free(cap.rows);
     g_result_capture = NULL;
+
+    /* 1b. Advanced Window Functions & Framing (LEAD, LAG, NTILE, ROWS BETWEEN) */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement(
+        "SELECT dept, name, salary, "
+        "LAG(salary, 1, '0') OVER (PARTITION BY dept ORDER BY salary ASC) AS lag_sal, "
+        "LEAD(salary, 1, '0') OVER (PARTITION BY dept ORDER BY salary ASC) AS lead_sal, "
+        "NTILE(2) OVER (PARTITION BY dept ORDER BY salary ASC) AS nt, "
+        "SUM(salary) OVER (PARTITION BY dept ORDER BY salary ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_sum "
+        "FROM emp;", &quit));
+    ST_CHECK(cap.row_count == 5);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1c. Derived Tables in FROM clause */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement(
+        "SELECT d_name, d_sal FROM (SELECT name AS d_name, salary AS d_sal FROM emp WHERE salary >= 6000) AS sub;", &quit));
+    ST_CHECK(cap.row_count == 3);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1d. Views (CREATE VIEW, SELECT FROM VIEW, DROP VIEW) */
+    ST_CHECK(execute_create_view_in_db(db, "V_HIGH_EMP", "SELECT name, salary FROM emp WHERE salary >= 6000", false));
+    ST_CHECK(db->view_count == 1);
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT name, salary FROM v_high_emp;", &quit));
+    ST_CHECK(cap.row_count == 3);
+    free(cap.rows);
+    g_result_capture = NULL;
+    ST_CHECK(execute_drop_view_in_db(db, "V_HIGH_EMP", false));
+    ST_CHECK(db->view_count == 0);
+
+    /* 1e. CHECK Constraints */
+    int chk_affected = 0;
+    Parser p_chk = { .cursor = "CREATE TABLE chk_test (id NUMBER PRIMARY KEY, age NUMBER CHECK (age >= 18));" };
+    scan_next_token(&p_chk);
+    consume_keyword(&p_chk, "CREATE");
+    ST_CHECK(execute_create_table(&p_chk, db));
+    Parser p_ins1 = { .cursor = "INSERT INTO chk_test VALUES (1, 25);" };
+    scan_next_token(&p_ins1);
+    consume_keyword(&p_ins1, "INSERT");
+    ST_CHECK(execute_insert_row(&p_ins1, db, &chk_affected));
+    Parser p_ins2 = { .cursor = "INSERT INTO chk_test VALUES (2, 15);" };
+    scan_next_token(&p_ins2);
+    consume_keyword(&p_ins2, "INSERT");
+    ST_CHECK(!execute_insert_row(&p_ins2, db, &chk_affected));
+
+    /* 1f. RIGHT OUTER JOIN and USING clause */
+    Parser p_td = { .cursor = "CREATE TABLE t_dept (dept VARCHAR2(20), budget NUMBER);" };
+    scan_next_token(&p_td);
+    consume_keyword(&p_td, "CREATE");
+    ST_CHECK(execute_create_table(&p_td, db));
+    Parser p_td_ins1 = { .cursor = "INSERT INTO t_dept VALUES ('HR', 10000);" };
+    scan_next_token(&p_td_ins1);
+    consume_keyword(&p_td_ins1, "INSERT");
+    ST_CHECK(execute_insert_row(&p_td_ins1, db, &chk_affected));
+    Parser p_td_ins2 = { .cursor = "INSERT INTO t_dept VALUES ('LEGAL', 5000);" };
+    scan_next_token(&p_td_ins2);
+    consume_keyword(&p_td_ins2, "INSERT");
+    ST_CHECK(execute_insert_row(&p_td_ins2, db, &chk_affected));
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT e.name, d.dept, d.budget FROM emp e RIGHT JOIN t_dept d ON e.dept = d.dept;", &quit));
+    ST_CHECK(cap.row_count >= 4);
+    free(cap.rows);
+    g_result_capture = NULL;
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT e.name, t_dept.budget FROM emp e JOIN t_dept USING (dept);", &quit));
+    ST_CHECK(cap.row_count == 3);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1g. EXPLAIN and Developer Diagnostics */
+    ST_CHECK(execute_console_statement("EXPLAIN SELECT * FROM emp WHERE salary > 5000;", &quit));
+    ST_CHECK(execute_console_statement("EXPLAIN ANALYZE SELECT * FROM emp WHERE salary > 5000;", &quit));
+    ST_CHECK(execute_console_statement("EXPLAIN CHECK SELECT * FROM emp WHERE salary > 5000;", &quit));
+    ST_CHECK(execute_console_statement("SET TIMING ON;", &quit));
+    ST_CHECK(g_timing == true);
+    ST_CHECK(execute_console_statement("SET TIMING OFF;", &quit));
+    ST_CHECK(g_timing == false);
+    ST_CHECK(execute_console_statement("SET STATS ON;", &quit));
+    ST_CHECK(g_stats_enabled == true);
+    ST_CHECK(execute_console_statement("SET STATS OFF;", &quit));
+    ST_CHECK(g_stats_enabled == false);
+    ST_CHECK(execute_console_statement("SHOW PROFILE;", &quit));
+
+    /* 1h. Session Variables & Scripting Automation */
+    set_session_variable("test_dept", "HR");
+    ST_CHECK(get_session_variable("test_dept") && !strcmp(get_session_variable("test_dept"), "HR"));
+    char subst_res[128];
+    substitute_session_variables("SELECT * FROM emp WHERE dept = :'test_dept';", subst_res, sizeof(subst_res));
+    ST_CHECK(strstr(subst_res, "'HR'") != NULL);
+    ST_CHECK(execute_console_statement("PROMPT Running developer tests...", &quit));
+    ST_CHECK(execute_console_statement("ECHO Checking script logging...", &quit));
+    ST_CHECK(execute_console_statement("DEFINE batch_id = 'BATCH001';", &quit));
+    ST_CHECK(get_session_variable("batch_id") && !strcmp(get_session_variable("batch_id"), "BATCH001"));
+    ST_CHECK(execute_console_statement("SET ON_ERROR_STOP ON;", &quit));
+    ST_CHECK(g_on_error_stop == true);
+    ST_CHECK(execute_console_statement("SET ON_ERROR_STOP OFF;", &quit));
+    ST_CHECK(g_on_error_stop == false);
+    char fmt_buf[256];
+    format_sql_query("select a,b from c where x=1;", fmt_buf, sizeof(fmt_buf));
+    ST_CHECK(strstr(fmt_buf, "SELECT") != NULL);
+
+    /* 1i. Output Formats (JSONL & HTML) */
+    ST_CHECK(execute_console_statement("SET FORMAT JSONL;", &quit));
+    ST_CHECK(g_output_format == FORMAT_JSONL);
+    ST_CHECK(execute_console_statement("SET FORMAT HTML;", &quit));
+    ST_CHECK(g_output_format == FORMAT_HTML);
+    ST_CHECK(execute_console_statement("SET FORMAT TABLE;", &quit));
+    ST_CHECK(g_output_format == FORMAT_TABLE);
+
+    /* 1j. ANSI information_schema Virtual Tables */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT table_name, table_schema FROM information_schema.tables;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT column_name, data_type FROM information_schema.columns;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1k. Advanced Standards: Set Operations (INTERSECT, EXCEPT), FULL OUTER JOIN, Recursive CTE, Windows & Triggers */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT 1 AS x FROM DUAL INTERSECT SELECT 1 AS x FROM DUAL;", &quit));
+    ST_CHECK(cap.row_count == 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT 1 AS x FROM DUAL EXCEPT SELECT 1 AS x FROM DUAL;", &quit));
+    ST_CHECK(cap.row_count == 0);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT emp.name, t_dept.dept, t_dept.budget FROM emp FULL OUTER JOIN t_dept ON emp.dept = t_dept.dept;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("WITH RECURSIVE cte AS (SELECT 1 AS n FROM DUAL) SELECT n FROM cte;", &quit));
+    ST_CHECK(cap.row_count == 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    Parser p_tr_log = { .cursor = "CREATE TABLE trig_log (msg VARCHAR2(100));" };
+    scan_next_token(&p_tr_log);
+    consume_keyword(&p_tr_log, "CREATE");
+    ST_CHECK(execute_create_table(&p_tr_log, db));
+
+    ST_CHECK(execute_create_trigger_in_db(db, "tr_emp_ins", "EMP", TRIGGER_TIME_AFTER, TRIGGER_EVENT_INSERT, "INSERT INTO trig_log VALUES ('new_emp');", false));
+    ST_CHECK(find_trigger_index(db, "tr_emp_ins") >= 0);
+    ST_CHECK(execute_console_statement("SHOW TRIGGERS;", &quit));
+    ST_CHECK(execute_console_statement("INSERT INTO emp (dept, name, salary) VALUES ('HR', 'TestTrigger', 4500);", &quit));
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT msg FROM trig_log;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+    ST_CHECK(execute_drop_trigger_in_db(db, "tr_emp_ins", false));
+    ST_CHECK(find_trigger_index(db, "tr_emp_ins") < 0);
 
     /* 2. JSON Path Extraction (->, ->>, JSON_VALUE) */
     char out_val[128];
@@ -1520,6 +1755,52 @@ static bool run_suite_new_features(void) {
     ST_CHECK(!strcmp(cap_ora.rows[0][1].text, "HAS_ROWID") && !strcmp(cap_ora.rows[0][2].text, "Alpha"));
     free(cap_ora.rows);
     g_result_capture = NULL;
+
+    /* 10. Virtual System Catalogs & Extended Functions */
+    g_db = db;
+    QueryResultCapture cap_vcat = { .silent = true };
+    g_result_capture = &cap_vcat;
+    Parser p_pg_tables = { .cursor = "SELECT tablename, schemaname FROM pg_catalog.pg_tables;" };
+    scan_next_token(&p_pg_tables);
+    consume_keyword(&p_pg_tables, "SELECT");
+    ST_CHECK(execute_select_query(&p_pg_tables) && cap_vcat.row_count > 0);
+    free(cap_vcat.rows);
+
+    memset(&cap_vcat, 0, sizeof(cap_vcat));
+    cap_vcat.silent = true;
+    Parser p_pg_db = { .cursor = "SELECT datname, encoding FROM pg_catalog.pg_database;" };
+    scan_next_token(&p_pg_db);
+    consume_keyword(&p_pg_db, "SELECT");
+    ST_CHECK(execute_select_query(&p_pg_db) && cap_vcat.row_count == 1);
+    free(cap_vcat.rows);
+
+    memset(&cap_vcat, 0, sizeof(cap_vcat));
+    cap_vcat.silent = true;
+    Parser p_fn = { .cursor = "SELECT VERSION(), CURRENT_SCHEMA(), CURRENT_DATABASE();" };
+    scan_next_token(&p_fn);
+    consume_keyword(&p_fn, "SELECT");
+    ST_CHECK(execute_select_query(&p_fn) && cap_vcat.row_count == 1);
+    ST_CHECK(strstr(cap_vcat.rows[0][0].text, "SQL Server") != NULL);
+    ST_CHECK(!strcmp(cap_vcat.rows[0][1].text, "public"));
+    free(cap_vcat.rows);
+    g_result_capture = NULL;
+
+    /* 11. Buffer Pool Free Page Recycling */
+    const char* fp_db_path = "selftest_tmp/test_freepage.db";
+    selftest_unlink(fp_db_path);
+    int fp_fd = selftest_open_file(fp_db_path);
+    ST_CHECK(fp_fd >= 0);
+    BufferPool fp_bp;
+    buffer_pool_init(&fp_bp);
+    uint32_t p0 = buffer_pool_alloc_page(&fp_bp, fp_fd, PAGE_TYPE_DATA);
+    uint32_t p1 = buffer_pool_alloc_page(&fp_bp, fp_fd, PAGE_TYPE_DATA);
+    ST_CHECK(p0 == 0 && p1 == 1);
+    ST_CHECK(buffer_pool_free_page(&fp_bp, fp_fd, p0));
+    uint32_t p_recycled = buffer_pool_alloc_page(&fp_bp, fp_fd, PAGE_TYPE_DATA);
+    ST_CHECK(p_recycled == p0); /* Recycled page 0 */
+    buffer_pool_destroy(&fp_bp, fp_fd);
+    selftest_close_file(fp_fd);
+    selftest_unlink(fp_db_path);
 
     g_db = NULL;
     g_committed = NULL;
@@ -2214,10 +2495,10 @@ bool execute_self_test(const char* filter) {
     } else {
         printf("Summary: %d/%d suites passed | %d total checks verified | %.1f ms total\n",
                passed_suites, ran_suites, g_st_assertions, total_ms);
-        if (failed_suites == 0) {
+        if (failed_suites == 0 && g_st_failures == 0) {
             puts("RESULT:  ALL SELF-TEST SUITES PASSED SUCCESSFULLY.");
         } else {
-            printf("RESULT:  %d SUITE(S) FAILED.\n", failed_suites);
+            printf("RESULT:  %d SUITE(S) FAILED (%d assertion failures).\n", failed_suites, g_st_failures);
         }
     }
     puts("================================================================================");

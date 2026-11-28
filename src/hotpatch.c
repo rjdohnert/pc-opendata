@@ -31,7 +31,9 @@ typedef socklen_t hotpatch_socklen_t;
    load failure after a successful CreateProcess effectively impossible. */
 #define HOTPATCH_CHILD_CONFIRM_MS 250
 
+#ifdef _WIN32
 static int g_launch_argc;
+#endif
 static char** g_launch_argv;
 static char g_launch_exe[PATH_CAP];
 
@@ -63,9 +65,11 @@ static bool is_hotpatch_variable(const char* entry) {
 #endif
 
 void hotpatch_capture_launch(int argc, char** argv) {
-    g_launch_argc = 0;
     g_launch_argv = NULL;
     g_launch_exe[0] = '\0';
+#ifdef _WIN32
+    g_launch_argc = 0;
+#endif
     if (argc < 1 || !argv || !argv[0] || !*argv[0]) return;
     /* Resolve the launch path without following symlinks: a hot patch replaces
        (or repoints) the binary at the original path, and the successor must
@@ -126,7 +130,9 @@ void hotpatch_capture_launch(int argc, char** argv) {
         g_launch_argv[kept++] = argv[i];
     }
     g_launch_argv[kept] = NULL;
+#ifdef _WIN32
     g_launch_argc = kept;
+#endif
 }
 
 #ifndef _WIN32

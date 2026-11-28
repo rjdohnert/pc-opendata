@@ -87,6 +87,64 @@ if (Test-Path -LiteralPath $sourcePdb -PathType Leaf) {
     Copy-Item -LiteralPath $sourcePdb -Destination (Join-Path $InstallDir 'opendata.pdb') -Force
 }
 
+# Copy designer.png icon for shortcuts and Windows Terminal Profile
+$iconCandidates = @(
+    (Join-Path $scriptDir 'designer.png'),
+    (Join-Path $scriptDir 'Designer.png'),
+    (Join-Path (Split-Path -Parent $scriptDir) 'designer.png'),
+    (Join-Path (Split-Path -Parent $scriptDir) 'Designer.png')
+)
+$sourceIcon = $null
+foreach ($icand in $iconCandidates) {
+    if ($icand -and (Test-Path -LiteralPath $icand -PathType Leaf)) {
+        $sourceIcon = (Resolve-Path -LiteralPath $icand).Path
+        break
+    }
+}
+$destIcon = Join-Path $InstallDir 'designer.png'
+if ($sourceIcon) {
+    Write-Host "Installing icon to $destIcon..." -ForegroundColor Green
+    Copy-Item -LiteralPath $sourceIcon -Destination $destIcon -Force
+}
+
+# Automatically configure Windows Terminal Profile (JSON Fragment Extension)
+$wtFragmentsBase = 'C:\ProgramData\Microsoft\Windows Terminal\Fragments'
+$wtOpenDataDir = Join-Path $wtFragmentsBase 'OpenDataSQL'
+try {
+    if (-not (Test-Path -LiteralPath $wtOpenDataDir)) {
+        New-Item -ItemType Directory -Path $wtOpenDataDir -Force | Out-Null
+    }
+    
+    $iconPathForProfile = if (Test-Path -LiteralPath $destIcon) { $destIcon } elseif ($sourceIcon) { $sourceIcon } else { '' }
+    if ($sourceIcon) {
+        Copy-Item -LiteralPath $sourceIcon -Destination (Join-Path $wtOpenDataDir 'designer.png') -Force -ErrorAction SilentlyContinue
+    }
+
+    $escapedExe = $destExe.Replace('\', '\\')
+    $escapedIcon = if ($iconPathForProfile) { $iconPathForProfile.Replace('\', '\\') } else { '' }
+
+    $wtJsonContent = @"
+{
+  "`$schema": "https://aka.ms/terminal-profiles-schema",
+  "profiles": [
+    {
+      "guid": "{9f193850-8b6b-4e6f-a89f-29d6d354b231}",
+      "name": "PC/OpenData SQL",
+      "commandline": "\"$escapedExe\"",
+      "icon": "$escapedIcon",
+      "startingDirectory": "%USERPROFILE%",
+      "hidden": false
+    }
+  ]
+}
+"@
+    $wtJsonPath = Join-Path $wtOpenDataDir 'opendata.json'
+    [System.IO.File]::WriteAllText($wtJsonPath, $wtJsonContent, [System.Text.Encoding]::UTF8)
+    Write-Host "Configured Windows Terminal profile: $wtJsonPath" -ForegroundColor Green
+} catch {
+    Write-Warning "Could not register Windows Terminal profile fragment: $_"
+}
+
 # Remove legacy standalone test binary if present from earlier installs
 $legacyTestExe = Join-Path $InstallDir 'OpenDataSQLtest.exe'
 if (Test-Path -LiteralPath $legacyTestExe -PathType Leaf) {
@@ -131,6 +189,8 @@ Write-Host "PC/OpenData SQL Server installed successfully (System-Wide)!" -Foreg
 Write-Host "Target Directory : $InstallDir" -ForegroundColor White
 Write-Host "Installed Files  :" -ForegroundColor White
 Write-Host "  - opendata.exe (SQL Server Engine, Interactive Shell & Built-In Self-Test)" -ForegroundColor White
+Write-Host "  - designer.png (Application and Windows Terminal Icon)" -ForegroundColor White
+Write-Host "Terminal Profile : Windows Terminal Profile configured (PC/OpenData SQL)" -ForegroundColor White
 Write-Host "System PATH      : Configured for all users" -ForegroundColor White
 Write-Host "Scope            : Machine-Wide (NO LOCAL USER INSTALL)" -ForegroundColor White
 Write-Host "==============================================================" -ForegroundColor Green

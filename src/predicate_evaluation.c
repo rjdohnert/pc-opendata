@@ -124,7 +124,11 @@ bool parse_comparison_predicate(Parser* p, const Scope* scope, Predicate* pred) 
     bool func_l2 = !func_cosine && consume_keyword(p, "L2_DISTANCE");
     if (func_cosine || func_l2) {
         if (!consume_token(p, TK_LP)) return false;
-        if (!parse_column_reference(p, &name) || !resolve_column_reference(scope, &name, &pred->left)) return false;
+        if (!parse_column_reference(p, &name)) return false;
+        if (!resolve_column_reference(scope, &name, &pred->left)) {
+            if (scope && scope->count > 0 && scope->tables[0]) report_column_not_found(scope->tables[0], name.column);
+            return false;
+        }
         if (!consume_token(p, TK_COMMA) || p->kind != TK_STRING) return false;
         pred->expr_op = func_cosine ? 'C' : 'L';
         snprintf(pred->expr_operand.text, sizeof(pred->expr_operand.text), "%s", p->text);
@@ -132,7 +136,11 @@ bool parse_comparison_predicate(Parser* p, const Scope* scope, Predicate* pred) 
         scan_next_token(p);
         if (!consume_token(p, TK_RP)) return false;
     } else {
-        if (!parse_column_reference(p, &name) || !resolve_column_reference(scope, &name, &pred->left)) return false;
+        if (!parse_column_reference(p, &name)) return false;
+        if (!resolve_column_reference(scope, &name, &pred->left)) {
+            if (scope && scope->count > 0 && scope->tables[0]) report_column_not_found(scope->tables[0], name.column);
+            return false;
+        }
     }
     if (!strcmp(name.column, "ROWNUM")) {
         pred->is_rownum = true;
@@ -223,7 +231,11 @@ bool parse_comparison_predicate(Parser* p, const Scope* scope, Predicate* pred) 
     if (p->kind < TK_EQ || p->kind > TK_GE) return false;
     scan_next_token(p);
     if (p->kind == TK_ID && !token_is_keyword(p, "NULL")) {
-        if (!parse_column_reference(p, &name) || !resolve_column_reference(scope, &name, &pred->right)) return false;
+        if (!parse_column_reference(p, &name)) return false;
+        if (!resolve_column_reference(scope, &name, &pred->right)) {
+            if (scope && scope->count > 0 && scope->tables[0]) report_column_not_found(scope->tables[0], name.column);
+            return false;
+        }
         pred->right_column = true;
         DataType rtype = (pred->right.table & 0x1000) ?
             g_outer_scope->tables[pred->right.table & ~0x1000]->columns[pred->right.column].type :

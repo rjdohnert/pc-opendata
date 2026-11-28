@@ -66,6 +66,13 @@ The engine compiles into an ultra-compact standalone binary (~1.38 MB on Windows
 - **AES-256-GCM Storage Encryption:** Protect at-rest database backups and snapshots with authenticated AES-256 encryption.
 - **Cryptographic Memory Cleansing:** Stack-based key material is cleansed immediately upon completion using `SecureZeroMemory` (Windows) and `OPENSSL_cleanse` (POSIX/Linux).
 
+### 8. Comprehensive Built-in SQL Functions Library
+- **String Processing:** `REPLACE(str, search, rep)`, `LPAD(str, len [, pad])`, `RPAD(str, len [, pad])`, `INSTR(str, substr)` / `STRPOS`, `LEFT(str, n)`, `RIGHT(str, n)`, `INITCAP(str)`, `SPLIT_PART(str, delim, idx)`, `REPEAT(str, n)` / `REPLICATE(str, n)`.
+- **Math & Numeric:** `SQRT(x)`, `POWER(b, e)` / `POW`, `EXP(x)`, `LN(x)` / `LOG`, `LOG10(x)`, `SIGN(x)`.
+- **Temporal Arithmetic:** `DATEADD(unit, interval, date)`, `DATEDIFF(unit, start, end)`, `DATE_TRUNC(unit, date)`, `DATEPART(unit, date)` / `EXTRACT(unit FROM date)`.
+- **OS-Native Cryptography & UUIDs:** `GEN_RANDOM_UUID()` / `UUID()` (RFC 4122 v4), `MD5(str)` (32 hex characters), `SHA256(str)` / `SHA2` (64 hex characters) via Windows CNG/BCrypt and POSIX OpenSSL `libcrypto`, `RANDOM()` / `RAND()`.
+- **Semi-Structured JSON:** `JSON_VALID(str)` (recursive-descent validator), `JSON_ARRAY_LENGTH(col [, path])` (array element counter).
+
 ---
 
 ## Security & Reliability Fixes in 27.0
@@ -107,7 +114,7 @@ opendata --execute "SELF-TEST;"
 
 ### Self-Test Results (27.0 Release Build):
 - **13 Test Suites Executed:** Storage, B-Tree, Hash Index, Slotted Row, Transactions, Concurrency, WAL Durability, Vector HNSW, Full-Text Search, JSON/CSV Engine, Authentication, Replication, Network Protocol.
-- **Assertions:** 3,728 / 3,728 checks passed (100% success rate, 0 failures).
+- **Assertions:** 3,851 / 3,851 checks passed (100% success rate, 0 failures).
 
 ---
 

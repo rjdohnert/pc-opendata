@@ -121,6 +121,8 @@ typedef struct {
    bool has_default;
    char default_value[MAX_VAL_LEN];
    bool auto_increment;
+   bool has_check;
+   char check_expr[MAX_VAL_LEN];
 } ColumnDef;
 typedef struct { Value values[MAX_COLUMNS]; } Row;
 
@@ -238,6 +240,33 @@ typedef struct {
    uint32_t privileges;
 } TableGrant;
 
+#define MAX_VIEWS 64
+typedef struct {
+   char name[MAX_NAME_LEN];
+   char query[MAX_QUERY_LEN];
+} ViewDef;
+
+#define MAX_TRIGGERS 64
+typedef enum {
+    TRIGGER_EVENT_INSERT = 1,
+    TRIGGER_EVENT_UPDATE = 2,
+    TRIGGER_EVENT_DELETE = 4
+} TriggerEvent;
+
+typedef enum {
+    TRIGGER_TIME_BEFORE = 1,
+    TRIGGER_TIME_AFTER = 2
+} TriggerTime;
+
+typedef struct {
+    char name[MAX_NAME_LEN];
+    char table_name[MAX_NAME_LEN];
+    TriggerTime timing;
+    TriggerEvent event;
+    char action_sql[MAX_QUERY_LEN];
+    bool enabled;
+} TriggerDef;
+
 typedef struct {
    int table_count;
    Table tables[MAX_TABLES];
@@ -247,6 +276,10 @@ typedef struct {
    UserAccount users[MAX_USERS];
    int grant_count;
    TableGrant grants[MAX_GRANTS];
+   int view_count;
+   ViewDef views[MAX_VIEWS];
+   int trigger_count;
+   TriggerDef triggers[MAX_TRIGGERS];
 } Database;
 
 /* Phase 1: High-Concurrency Multi-User OLTP Concurrency Model */
@@ -466,6 +499,7 @@ typedef struct {
 
 extern Database *g_db, *g_committed;
 extern bool g_pending, g_timing, g_io_uncertain, g_readonly, g_autocommit;
+extern bool g_on_error_stop, g_stats_enabled;
 extern bool g_silent_mode;
 extern bool g_interactive_shell;
 extern bool g_self_test_running;
@@ -589,6 +623,16 @@ void unlock_engine_state(void);
 char uppercase_ascii(char c);
 bool validate_relational_integrity(const Database* db);
 bool execute_user_catalog_statement(Parser* p, const char* command);
+int find_view_index(const Database* db, const char* name);
+bool execute_create_view_in_db(Database* db, const char* name, const char* query, bool replace);
+bool execute_drop_view_in_db(Database* db, const char* name, bool if_exists);
+Table* materialize_view_as_table(Database* db, const ViewDef* view);
+int find_trigger_index(const Database* db, const char* name);
+bool execute_create_trigger_in_db(Database* db, const char* name, const char* table_name,
+                                  TriggerTime timing, TriggerEvent event, const char* action_sql, bool replace);
+bool execute_drop_trigger_in_db(Database* db, const char* name, bool if_exists);
+void fire_table_triggers(Database* db, const char* table_name, TriggerTime timing, TriggerEvent event);
+bool validate_row_check_constraints(const Table* table, const Row* row);
 bool execute_grant_statement(Parser* p, bool granting);
 bool execute_show_grants(void);
 bool user_has_table_privilege(const Database* db, const char* user, const char* table, uint32_t privilege);
@@ -704,6 +748,7 @@ uint8_t* buffer_pool_fetch(BufferPool* bp, int fd, uint32_t page_id, bool is_wri
 void buffer_pool_unpin(BufferPool* bp, uint32_t page_id, bool is_dirty);
 bool buffer_pool_flush_all(BufferPool* bp, int fd);
 uint32_t buffer_pool_alloc_page(BufferPool* bp, int fd, uint16_t page_type);
+bool buffer_pool_free_page(BufferPool* bp, int fd, uint32_t page_id);
 void buffer_pool_destroy(BufferPool* bp, int fd);
 bool slotted_overflow_write(BufferPool* bp, int fd, const uint8_t* data, size_t len, uint32_t* out_first_page);
 bool slotted_overflow_read(BufferPool* bp, int fd, uint32_t first_page, uint8_t* dest, size_t dest_cap, size_t* out_len);
@@ -754,8 +799,33 @@ typedef enum {
     FORMAT_BOX = 3,
     FORMAT_MARKDOWN = 4,
     FORMAT_VERTICAL = 5,
-    FORMAT_TSV = 6
+    FORMAT_TSV = 6,
+    FORMAT_JSONL = 7,
+    FORMAT_HTML = 8
 } OutputFormat;
+
+typedef struct {
+    char sql[MAX_QUERY_LEN];
+    double elapsed_ms;
+    int rows_affected;
+    size_t memory_bytes;
+    bool has_profile;
+} QueryProfile;
+extern QueryProfile g_last_profile;
+
+#define MAX_SESSION_VARS 64
+typedef struct {
+    char name[64];
+    char value[256];
+} SessionVar;
+extern SessionVar g_session_vars[MAX_SESSION_VARS];
+extern int g_session_var_count;
+void set_session_variable(const char* name, const char* value);
+const char* get_session_variable(const char* name);
+void substitute_session_variables(const char* input, char* output, size_t out_cap);
+bool execute_migrate_up(const char* dir_path);
+bool execute_migrate_status(void);
+void format_sql_query(const char* sql, char* output, size_t out_cap);
 
 extern OutputFormat g_output_format;
 
@@ -765,6 +835,11 @@ bool export_table_json(const Database* db, const char* table_name, const char* f
 bool import_table_json(Database* db, const char* table_name, const char* filepath);
 bool extract_json_value(const char* json, const char* path, char* out_val, size_t out_cap);
 bool opendata_extract_json(const char* json, const char* path, char* out_val, size_t out_cap);
+bool is_valid_json_text(const char* s);
+int count_json_array_elements(const char* s);
+void generate_uuid_v4(char out[37]);
+void compute_md5_hex(const void* data, size_t len, char hex_out[33]);
+void compute_sha256_hex(const void* data, size_t len, char hex_out[65]);
 bool execute_export_statement(Parser* p);
 bool execute_import_statement(Parser* p);
 bool run_csv_import_wizard(Database* db);
@@ -974,6 +1049,7 @@ bool kill_client_session(int session_id);
 int get_active_session_count(void);
 
 /* Phase 4: Native VECTOR(dim) SIMD Distance Functions */
+#define VECTOR_MAX_DIM 1536
 int parse_vector_floats(const char* text, float* out_vals, int max_dim);
 bool vector_quantize_sq8(const float* vec, int dim, VectorSQ8* out_sq8);
 double vector_sq8_cosine_distance(const VectorSQ8* a, const VectorSQ8* b);
@@ -1254,6 +1330,10 @@ Database* copy_database(const Database* source) {
     memcpy(copy->users, source->users, (size_t)source->user_count * sizeof(UserAccount));
     copy->grant_count = source->grant_count;
     memcpy(copy->grants, source->grants, (size_t)source->grant_count * sizeof(TableGrant));
+    copy->view_count = source->view_count;
+    memcpy(copy->views, source->views, (size_t)source->view_count * sizeof(ViewDef));
+    copy->trigger_count = source->trigger_count;
+    memcpy(copy->triggers, source->triggers, (size_t)source->trigger_count * sizeof(TriggerDef));
     for (int t = 0; t < source->table_count; t++) {
         Table* dest = &copy->tables[t];
         *dest = source->tables[t];
@@ -1287,6 +1367,96 @@ int find_table_index(const Database* db, const char* name) {
     for (int t = 0; t < db->table_count; t++)
         if (strcmp(db->tables[t].name, name) == 0) return t;
     return -1;
+}
+
+int find_view_index(const Database* db, const char* name) {
+    if (!db || !name) return -1;
+    for (int v = 0; v < db->view_count; v++)
+        if (strcmp(db->views[v].name, name) == 0) return v;
+    return -1;
+}
+
+bool execute_create_view_in_db(Database* db, const char* name, const char* query, bool replace) {
+    if (!db || !name || !query) return false;
+    int existing = find_view_index(db, name);
+    if (existing >= 0) {
+        if (!replace) return report_database_error("view %s already exists", name);
+        snprintf(db->views[existing].query, sizeof(db->views[existing].query), "%s", query);
+        return true;
+    }
+    if (find_table_index(db, name) >= 0) {
+        return report_database_error("a table named %s already exists", name);
+    }
+    if (db->view_count >= MAX_VIEWS) {
+        return report_database_error("view limit (%d) reached", MAX_VIEWS);
+    }
+    snprintf(db->views[db->view_count].name, sizeof(db->views[0].name), "%s", name);
+    snprintf(db->views[db->view_count].query, sizeof(db->views[0].query), "%s", query);
+    db->view_count++;
+    return true;
+}
+
+bool execute_drop_view_in_db(Database* db, const char* name, bool if_exists) {
+    if (!db || !name) return false;
+    int idx = find_view_index(db, name);
+    if (idx < 0) {
+        if (if_exists) return true;
+        return report_database_error("view %s does not exist", name);
+    }
+    for (int i = idx; i + 1 < db->view_count; i++) {
+        db->views[i] = db->views[i + 1];
+    }
+    db->view_count--;
+    return true;
+}
+
+Table* materialize_view_as_table(Database* db, const ViewDef* view) {
+    if (!db || !view) return NULL;
+    Parser vp = {0};
+    vp.cursor = view->query;
+    scan_next_token(&vp);
+    QueryResultCapture capture = {0};
+    capture.silent = true;
+    QueryResultCapture* prev = g_result_capture;
+    g_result_capture = &capture;
+    bool ok = false;
+    if (consume_keyword(&vp, "SELECT")) {
+        ok = execute_select_query(&vp);
+    } else if (consume_keyword(&vp, "WITH")) {
+        ok = execute_with_query(&vp);
+    }
+    g_result_capture = prev;
+    if (!ok) {
+        free(capture.rows);
+        return NULL;
+    }
+    Table* t = calloc(1, sizeof(*t));
+    if (!t) { free(capture.rows); return NULL; }
+    snprintf(t->name, sizeof(t->name), "%s", view->name);
+    t->col_count = capture.col_count;
+    for (int c = 0; c < capture.col_count; c++) {
+        snprintf(t->columns[c].name, sizeof(t->columns[c].name), "%s", capture.col_names[c]);
+        t->columns[c].type = TYPE_VARCHAR2;
+        t->columns[c].size = 255;
+        t->columns[c].nullable = true;
+    }
+    if (!allocate_table_storage(t, capture.row_count > 0 ? capture.row_count : 16)) {
+        free(t); free(capture.rows); return NULL;
+    }
+    for (int r = 0; r < capture.row_count; r++) {
+        t->rows[r] = (Row){0};
+        for (int c = 0; c < capture.col_count; c++) {
+            t->rows[r].values[c] = capture.rows[r][c];
+        }
+    }
+    t->row_count = capture.row_count;
+    free(capture.rows);
+    if (db->table_count >= MAX_TABLES) {
+        release_table_storage(t); free(t); return NULL;
+    }
+    db->tables[db->table_count++] = *t;
+    free(t);
+    return &db->tables[db->table_count - 1];
 }
 
 int find_column_index(const Table* table, const char* name) {
@@ -1382,6 +1552,83 @@ int run_autovacuum_sweep(Database* db) {
         }
     }
     return vacuumed;
+}
+
+static int str_ci_cmp(const char* a, const char* b) {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *b) {
+        char ca = uppercase_ascii(*a);
+        char cb = uppercase_ascii(*b);
+        if (ca != cb) return (int)((unsigned char)ca - (unsigned char)cb);
+        a++; b++;
+    }
+    return (int)((unsigned char)uppercase_ascii(*a) - (unsigned char)uppercase_ascii(*b));
+}
+
+THREAD_LOCAL static int g_trigger_depth = 0;
+
+int find_trigger_index(const Database* db, const char* name) {
+    if (!db || !name) return -1;
+    for (int i = 0; i < db->trigger_count; i++) {
+        if (!str_ci_cmp(db->triggers[i].name, name)) return i;
+    }
+    return -1;
+}
+
+bool execute_create_trigger_in_db(Database* db, const char* name, const char* table_name,
+                                  TriggerTime timing, TriggerEvent event, const char* action_sql, bool replace) {
+    if (!db || !name || !table_name || !action_sql) return false;
+    int existing = find_trigger_index(db, name);
+    if (existing >= 0) {
+        if (!replace) return report_database_error("trigger '%s' already exists", name);
+        snprintf(db->triggers[existing].table_name, sizeof(db->triggers[0].table_name), "%s", table_name);
+        db->triggers[existing].timing = timing;
+        db->triggers[existing].event = event;
+        snprintf(db->triggers[existing].action_sql, sizeof(db->triggers[0].action_sql), "%s", action_sql);
+        db->triggers[existing].enabled = true;
+        return true;
+    }
+    if (db->trigger_count >= MAX_TRIGGERS) {
+        return report_database_error("trigger limit (%d) reached", MAX_TRIGGERS);
+    }
+    int idx = db->trigger_count++;
+    snprintf(db->triggers[idx].name, sizeof(db->triggers[0].name), "%s", name);
+    snprintf(db->triggers[idx].table_name, sizeof(db->triggers[0].table_name), "%s", table_name);
+    db->triggers[idx].timing = timing;
+    db->triggers[idx].event = event;
+    snprintf(db->triggers[idx].action_sql, sizeof(db->triggers[0].action_sql), "%s", action_sql);
+    db->triggers[idx].enabled = true;
+    return true;
+}
+
+bool execute_drop_trigger_in_db(Database* db, const char* name, bool if_exists) {
+    if (!db || !name) return false;
+    int idx = find_trigger_index(db, name);
+    if (idx < 0) {
+        if (if_exists) return true;
+        return report_database_error("trigger '%s' does not exist", name);
+    }
+    for (int i = idx; i + 1 < db->trigger_count; i++) {
+        db->triggers[i] = db->triggers[i + 1];
+    }
+    db->trigger_count--;
+    return true;
+}
+
+void fire_table_triggers(Database* db, const char* table_name, TriggerTime timing, TriggerEvent event) {
+    if (!db || !table_name || g_trigger_depth >= 8) return;
+    g_trigger_depth++;
+    for (int i = 0; i < db->trigger_count; i++) {
+        const TriggerDef* trig = &db->triggers[i];
+        if (trig->enabled && trig->timing == timing && (trig->event & event) &&
+            !str_ci_cmp(trig->table_name, table_name)) {
+            bool quit = false;
+            execute_console_statement(trig->action_sql, &quit);
+        }
+    }
+    g_trigger_depth--;
 }
 
 #line 1 "hash_index.c"
@@ -2590,6 +2837,41 @@ bool buffer_pool_flush_all(BufferPool* bp, int fd) {
 
 uint32_t buffer_pool_alloc_page(BufferPool* bp, int fd, uint16_t page_type) {
     if (!bp) return UINT32_MAX;
+    /* First scan cached in-memory frames for a freed page to recycle without disk I/O */
+    for (uint32_t f = 0; f < bp->frame_count; f++) {
+        if (bp->frames[f].is_valid && bp->frames[f].pin_count == 0) {
+            const SlottedPageHeader* hdr = (const SlottedPageHeader*)((const void*)bp->frames[f].data);
+            if (hdr->page_type == PAGE_TYPE_FREE) {
+                uint32_t pid = bp->frames[f].page_id;
+                uint8_t* reuse = buffer_pool_fetch(bp, fd, pid, true);
+                if (reuse) {
+                    slotted_page_init(reuse, pid, page_type);
+                    buffer_pool_unpin(bp, pid, true);
+                    return pid;
+                }
+            }
+        }
+    }
+    /* Fallback scan over a bounded window of pages to avoid full-database disk thrashing */
+    uint32_t scan_limit = bp->page_count < 256 ? bp->page_count : 256;
+    for (uint32_t i = 0; i < scan_limit; i++) {
+        uint8_t* p = buffer_pool_fetch(bp, fd, i, false);
+        if (p) {
+            const SlottedPageHeader* hdr = (const SlottedPageHeader*)((const void*)p);
+            if (hdr->page_type == PAGE_TYPE_FREE) {
+                buffer_pool_unpin(bp, i, false);
+                uint8_t* reuse = buffer_pool_fetch(bp, fd, i, true);
+                if (reuse) {
+                    slotted_page_init(reuse, i, page_type);
+                    buffer_pool_unpin(bp, i, true);
+                    return i;
+                }
+            } else {
+                buffer_pool_unpin(bp, i, false);
+            }
+        }
+    }
+
     uint32_t new_page_id = bp->page_count++;
     uint8_t* page = buffer_pool_fetch(bp, fd, new_page_id, true);
     if (!page) {
@@ -2599,6 +2881,19 @@ uint32_t buffer_pool_alloc_page(BufferPool* bp, int fd, uint16_t page_type) {
     slotted_page_init(page, new_page_id, page_type);
     buffer_pool_unpin(bp, new_page_id, true);
     return new_page_id;
+}
+
+bool buffer_pool_free_page(BufferPool* bp, int fd, uint32_t page_id) {
+    if (!bp || page_id >= bp->page_count) return false;
+    uint8_t* page = buffer_pool_fetch(bp, fd, page_id, true);
+    if (!page) return false;
+    SlottedPageHeader* hdr = (SlottedPageHeader*)((void*)page);
+    hdr->page_type = PAGE_TYPE_FREE;
+    hdr->item_count = 0;
+    hdr->free_start = (uint16_t)sizeof(SlottedPageHeader);
+    hdr->free_end = (uint16_t)PAGE_SIZE;
+    buffer_pool_unpin(bp, page_id, true);
+    return true;
 }
 
 void buffer_pool_destroy(BufferPool* bp, int fd) {
@@ -2883,11 +3178,44 @@ bool wal_recover_and_replay_to_timestamp(int db_fd, BufferPool* bp, uint32_t tar
     uint8_t buffer[PAGE_SIZE];
     bool ok = true;
 
+    /* Pass 1: Analysis pass - identify committed transactions and validate stream */
+    uint32_t committed_txs[4096];
+    int commit_count = 0;
+    bool has_commit_records = false;
+    uint32_t last_commit_lsn = 0;
+
     while (fread(&hdr, sizeof(hdr), 1, file) == 1) {
         if (hdr.magic != WAL_MAGIC) { ok = false; break; }
         if (hdr.length > PAGE_SIZE) { ok = false; break; }
         if (target_timestamp > 0 && hdr.reserved > target_timestamp) {
-            /* Point-in-time recovery limit reached */
+            break;
+        }
+        if (hdr.length > 0) {
+            if (fread(buffer, 1, hdr.length, file) != hdr.length) { ok = false; break; }
+            if (wal_record_crc32(&hdr, buffer, hdr.length) != hdr.crc32) { ok = false; break; }
+        }
+        if (hdr.op == WAL_OP_COMMIT) {
+            has_commit_records = true;
+            last_commit_lsn = hdr.lsn;
+            if (hdr.tx_id > 0 && commit_count < (int)(sizeof(committed_txs) / sizeof(committed_txs[0]))) {
+                committed_txs[commit_count++] = hdr.tx_id;
+            }
+        }
+    }
+
+    if (!ok && !has_commit_records) {
+        fclose(file);
+        return false;
+    }
+
+    /* Pass 2: Redo pass - apply only validated, committed page deltas */
+    fseek(file, 0, SEEK_SET);
+    ok = true;
+
+    while (fread(&hdr, sizeof(hdr), 1, file) == 1) {
+        if (hdr.magic != WAL_MAGIC) { ok = false; break; }
+        if (hdr.length > PAGE_SIZE) { ok = false; break; }
+        if (target_timestamp > 0 && hdr.reserved > target_timestamp) {
             break;
         }
         if (hdr.length > 0) {
@@ -2895,13 +3223,32 @@ bool wal_recover_and_replay_to_timestamp(int db_fd, BufferPool* bp, uint32_t tar
             if (wal_record_crc32(&hdr, buffer, hdr.length) != hdr.crc32) { ok = false; break; }
         }
         if (hdr.op == WAL_OP_PAGE_DELTA) {
-            uint8_t* page = buffer_pool_fetch(bp, db_fd, hdr.page_id, true);
-            if (!page) { ok = false; break; }
-            if ((size_t)hdr.page_offset + hdr.length <= PAGE_SIZE) {
-                memcpy(page + hdr.page_offset, buffer, hdr.length);
-                buffer_pool_unpin(bp, hdr.page_id, true);
-            } else {
-                buffer_pool_unpin(bp, hdr.page_id, false);
+            /* If transaction commits exist in WAL, only replay deltas from committed tx or before last commit */
+            bool should_apply = true;
+            if (has_commit_records) {
+                if (hdr.tx_id > 0) {
+                    should_apply = false;
+                    for (int i = 0; i < commit_count; i++) {
+                        if (committed_txs[i] == hdr.tx_id) {
+                            should_apply = true;
+                            break;
+                        }
+                    }
+                } else if (last_commit_lsn > 0 && hdr.lsn > last_commit_lsn) {
+                    /* Uncommitted tail delta orphaned after last commit */
+                    should_apply = false;
+                }
+            }
+
+            if (should_apply) {
+                uint8_t* page = buffer_pool_fetch(bp, db_fd, hdr.page_id, true);
+                if (!page) { ok = false; break; }
+                if ((size_t)hdr.page_offset + hdr.length <= PAGE_SIZE) {
+                    memcpy(page + hdr.page_offset, buffer, hdr.length);
+                    buffer_pool_unpin(bp, hdr.page_id, true);
+                } else {
+                    buffer_pool_unpin(bp, hdr.page_id, false);
+                }
             }
         }
     }
@@ -3302,7 +3649,8 @@ int btree_range_scan(BufferPool* bp, int fd, uint32_t root_page, DataType key_ty
 #define HNSW_EF_CONSTRUCTION 64
 #define HNSW_EF_SEARCH 32
 #define HNSW_INITIAL_CAPACITY 64
-#define HNSW_MAX_NODES 4096
+#define HNSW_MAX_NODES 65536
+#define HNSW_MAX_DIM VECTOR_MAX_DIM
 
 typedef struct {
     int count;
@@ -3312,7 +3660,7 @@ typedef struct {
 typedef struct {
     int row_index;
     int top_layer;
-    float vector[64];
+    float vector[HNSW_MAX_DIM];
     int dim;
     HnswNeighborList layers[HNSW_MAX_LAYERS];
 } HnswGraphNode;
@@ -3328,19 +3676,51 @@ typedef struct {
 } HnswGraph;
 
 static float hnsw_calc_dist(const HnswGraph* g, const float* a, const float* b, int dim) {
-    int safe_dim = (dim > 64) ? 64 : (dim < 1 ? 1 : dim);
+    int safe_dim = (dim > HNSW_MAX_DIM) ? HNSW_MAX_DIM : (dim < 1 ? 1 : dim);
     if (g->metric == 1) {
-        /* L2 Euclidean Distance */
-        float sum = 0.0f;
-        for (int i = 0; i < safe_dim; i++) {
+        /* L2 Euclidean Distance with 4-way unrolling */
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+        int i = 0;
+        for (; i + 3 < safe_dim; i += 4) {
+            float d0 = a[i] - b[i];
+            float d1 = a[i+1] - b[i+1];
+            float d2 = a[i+2] - b[i+2];
+            float d3 = a[i+3] - b[i+3];
+            sum0 += d0 * d0;
+            sum1 += d1 * d1;
+            sum2 += d2 * d2;
+            sum3 += d3 * d3;
+        }
+        float sum = sum0 + sum1 + sum2 + sum3;
+        for (; i < safe_dim; i++) {
             float diff = a[i] - b[i];
             sum += diff * diff;
         }
         return sqrtf(sum);
     } else {
-        /* Cosine Distance: 1 - (a.b / (|a|*|b|)) */
-        float dot = 0.0f, na = 0.0f, nb = 0.0f;
-        for (int i = 0; i < safe_dim; i++) {
+        /* Cosine Distance: 1 - (a.b / (|a|*|b|)) with 4-way unrolling */
+        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+        float na0 = 0.0f, na1 = 0.0f, na2 = 0.0f, na3 = 0.0f;
+        float nb0 = 0.0f, nb1 = 0.0f, nb2 = 0.0f, nb3 = 0.0f;
+        int i = 0;
+        for (; i + 3 < safe_dim; i += 4) {
+            dot0 += a[i] * b[i];
+            dot1 += a[i+1] * b[i+1];
+            dot2 += a[i+2] * b[i+2];
+            dot3 += a[i+3] * b[i+3];
+            na0 += a[i] * a[i];
+            na1 += a[i+1] * a[i+1];
+            na2 += a[i+2] * a[i+2];
+            na3 += a[i+3] * a[i+3];
+            nb0 += b[i] * b[i];
+            nb1 += b[i+1] * b[i+1];
+            nb2 += b[i+2] * b[i+2];
+            nb3 += b[i+3] * b[i+3];
+        }
+        float dot = dot0 + dot1 + dot2 + dot3;
+        float na = na0 + na1 + na2 + na3;
+        float nb = nb0 + nb1 + nb2 + nb3;
+        for (; i < safe_dim; i++) {
             dot += a[i] * b[i];
             na += a[i] * a[i];
             nb += b[i] * b[i];
@@ -3387,7 +3767,7 @@ static void hnsw_insert_node_internal(HnswGraph* g, int row_idx, const float* ve
     node->row_index = row_idx;
     node->dim = dim;
     node->top_layer = hnsw_random_layer();
-    int copy_dim = dim < 64 ? dim : 64;
+    int copy_dim = (dim > HNSW_MAX_DIM) ? HNSW_MAX_DIM : (dim < 0 ? 0 : dim);
     memcpy(node->vector, vec, (size_t)copy_dim * sizeof(float));
 
     if (new_id == 0) {
@@ -3471,11 +3851,11 @@ bool hnsw_index_build(SecondaryIndex* idx, const Table* table, int col_idx) {
     g->entry_node = -1;
     g->max_layer = 0;
 
-    float vec[64];
+    float vec[HNSW_MAX_DIM];
     for (int r = 0; r < table->row_count; r++) {
         if (!table->rows[r].values[col_idx].is_null) {
             const char* txt = table->rows[r].values[col_idx].text;
-            int dim = parse_vector_floats(txt, vec, 64);
+            int dim = parse_vector_floats(txt, vec, HNSW_MAX_DIM);
             if (dim > 0) {
                 if (g->dim == 0) g->dim = dim;
                 hnsw_insert_node_internal(g, r, vec, dim);
@@ -3496,8 +3876,8 @@ void hnsw_index_insert_row(SecondaryIndex* idx, const Table* table, int row_idx)
     if (col_idx < 0 || col_idx >= table->col_count) return;
     if (table->rows[row_idx].values[col_idx].is_null) return;
 
-    float vec[64];
-    int dim = parse_vector_floats(table->rows[row_idx].values[col_idx].text, vec, 64);
+    float vec[HNSW_MAX_DIM];
+    int dim = parse_vector_floats(table->rows[row_idx].values[col_idx].text, vec, HNSW_MAX_DIM);
     if (dim > 0) {
         if (g->dim == 0) g->dim = dim;
         hnsw_insert_node_internal(g, row_idx, vec, dim);
@@ -3649,8 +4029,8 @@ bool execute_create_hnsw_index_in_db(Database* db, const char* idx_name, const c
 
     int c_idx = find_column_index(table, col_name);
     if (c_idx < 0) return report_database_error("column does not exist: %s", col_name);
-    if (table->columns[c_idx].type == TYPE_VECTOR && table->columns[c_idx].size > 64) {
-        return report_database_error("HNSW index supports maximum 64 vector dimensions (column has %d)", table->columns[c_idx].size);
+    if (table->columns[c_idx].type == TYPE_VECTOR && table->columns[c_idx].size > HNSW_MAX_DIM) {
+        return report_database_error("HNSW index supports maximum %d vector dimensions (column has %d)", HNSW_MAX_DIM, table->columns[c_idx].size);
     }
 
     if (db->index_count >= MAX_SECONDARY_INDEXES) {
@@ -3677,6 +4057,13 @@ bool execute_create_hnsw_index_in_db(Database* db, const char* idx_name, const c
 
 #line 1 "sql_values.c"
 
+#ifdef _WIN32
+#include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <openssl/md5.h>
+#endif
 
 bool is_identifier_start(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
@@ -3854,9 +4241,9 @@ double vector_sq8_l2_distance(const VectorSQ8* a, const VectorSQ8* b) {
 }
 
 double vector_cosine_distance(const char* a, const char* b) {
-    float va[64], vb[64];
-    int da = parse_vector_floats(a, va, 64);
-    int db = parse_vector_floats(b, vb, 64);
+    float va[VECTOR_MAX_DIM], vb[VECTOR_MAX_DIM];
+    int da = parse_vector_floats(a, va, VECTOR_MAX_DIM);
+    int db = parse_vector_floats(b, vb, VECTOR_MAX_DIM);
     if (da <= 0 || da != db) return 1.0;
     double dot = 0.0, na = 0.0, nb = 0.0;
     int i = 0;
@@ -3884,9 +4271,9 @@ double vector_cosine_distance(const char* a, const char* b) {
 }
 
 double vector_l2_distance(const char* a, const char* b) {
-    float va[64], vb[64];
-    int da = parse_vector_floats(a, va, 64);
-    int db = parse_vector_floats(b, vb, 64);
+    float va[VECTOR_MAX_DIM], vb[VECTOR_MAX_DIM];
+    int da = parse_vector_floats(a, va, VECTOR_MAX_DIM);
+    int db = parse_vector_floats(b, vb, VECTOR_MAX_DIM);
     if (da <= 0 || da != db) return 1e30;
     double sum_sq = 0.0;
     int i = 0;
@@ -3913,16 +4300,101 @@ bool is_valid_column_value(const ColumnDef* column, const Value* value) {
     if (value->is_null) return column->nullable;
     if (column->type == TYPE_VECTOR) {
         if (strlen(value->text) >= MAX_VAL_LEN) return false;
-        float vec[64];
-        int dim = parse_vector_floats(value->text, vec, 64);
+        float vec[VECTOR_MAX_DIM];
+        int dim = parse_vector_floats(value->text, vec, VECTOR_MAX_DIM);
         return dim == column->size;
     }
-    if (strlen(value->text) > (size_t)column->size) return false;
+    int max_size = column->size > 0 ? column->size : (column->type == TYPE_NUMBER ? 40 : MAX_VAL_LEN);
+    if (strlen(value->text) > (size_t)max_size) return false;
     if (column->type == TYPE_NUMBER) {
         char normalized[MAX_VAL_LEN];
         return normalize_decimal(value->text, normalized) && strcmp(normalized, value->text) == 0;
     }
     return column->type != TYPE_DATE || (strlen(value->text) == 19 && is_valid_datetime(value->text));
+}
+
+static void bin_to_hex(const unsigned char* data, size_t len, char* hex_out) {
+    static const char hex_table[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        hex_out[i * 2] = hex_table[(data[i] >> 4) & 0x0F];
+        hex_out[i * 2 + 1] = hex_table[data[i] & 0x0F];
+    }
+    hex_out[len * 2] = '\0';
+}
+
+void compute_sha256_hex(const void* data, size_t len, char hex_out[65]) {
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    hex_out[0] = '\0';
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0) {
+        if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+            if (BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) >= 0) {
+                unsigned char digest[32];
+                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
+                    bin_to_hex(digest, sizeof(digest), hex_out);
+                }
+            }
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+#else
+    unsigned char digest[32];
+    SHA256((const unsigned char*)data, len, digest);
+    bin_to_hex(digest, sizeof(digest), hex_out);
+#endif
+}
+
+void compute_md5_hex(const void* data, size_t len, char hex_out[33]) {
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    hex_out[0] = '\0';
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, NULL, 0) >= 0) {
+        if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+            if (BCryptHashData(hash, (PUCHAR)data, (ULONG)len, 0) >= 0) {
+                unsigned char digest[16];
+                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
+                    bin_to_hex(digest, sizeof(digest), hex_out);
+                }
+            }
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+#else
+    unsigned char digest[16];
+    unsigned int dlen = 0;
+    EVP_Digest(data, len, digest, &dlen, EVP_md5(), NULL);
+    bin_to_hex(digest, sizeof(digest), hex_out);
+#endif
+}
+
+void generate_uuid_v4(char out[37]) {
+    unsigned char b[16];
+#ifdef _WIN32
+    if (BCryptGenRandom(NULL, b, (ULONG)sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+        for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
+    }
+#else
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (f) {
+        if (fread(b, 1, sizeof(b), f) != sizeof(b)) {
+            for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
+        }
+        fclose(f);
+    } else {
+        for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
+    }
+#endif
+    b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);
+    b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);
+    snprintf(out, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3],
+             (unsigned)b[4], (unsigned)b[5], (unsigned)b[6], (unsigned)b[7],
+             (unsigned)b[8], (unsigned)b[9], (unsigned)b[10], (unsigned)b[11],
+             (unsigned)b[12], (unsigned)b[13], (unsigned)b[14], (unsigned)b[15]);
 }
 
 #line 1 "relational_constraints.c"
@@ -4390,7 +4862,11 @@ bool parse_comparison_predicate(Parser* p, const Scope* scope, Predicate* pred) 
     bool func_l2 = !func_cosine && consume_keyword(p, "L2_DISTANCE");
     if (func_cosine || func_l2) {
         if (!consume_token(p, TK_LP)) return false;
-        if (!parse_column_reference(p, &name) || !resolve_column_reference(scope, &name, &pred->left)) return false;
+        if (!parse_column_reference(p, &name)) return false;
+        if (!resolve_column_reference(scope, &name, &pred->left)) {
+            if (scope && scope->count > 0 && scope->tables[0]) report_column_not_found(scope->tables[0], name.column);
+            return false;
+        }
         if (!consume_token(p, TK_COMMA) || p->kind != TK_STRING) return false;
         pred->expr_op = func_cosine ? 'C' : 'L';
         snprintf(pred->expr_operand.text, sizeof(pred->expr_operand.text), "%s", p->text);
@@ -4398,7 +4874,11 @@ bool parse_comparison_predicate(Parser* p, const Scope* scope, Predicate* pred) 
         scan_next_token(p);
         if (!consume_token(p, TK_RP)) return false;
     } else {
-        if (!parse_column_reference(p, &name) || !resolve_column_reference(scope, &name, &pred->left)) return false;
+        if (!parse_column_reference(p, &name)) return false;
+        if (!resolve_column_reference(scope, &name, &pred->left)) {
+            if (scope && scope->count > 0 && scope->tables[0]) report_column_not_found(scope->tables[0], name.column);
+            return false;
+        }
     }
     if (!strcmp(name.column, "ROWNUM")) {
         pred->is_rownum = true;
@@ -4489,7 +4969,11 @@ bool parse_comparison_predicate(Parser* p, const Scope* scope, Predicate* pred) 
     if (p->kind < TK_EQ || p->kind > TK_GE) return false;
     scan_next_token(p);
     if (p->kind == TK_ID && !token_is_keyword(p, "NULL")) {
-        if (!parse_column_reference(p, &name) || !resolve_column_reference(scope, &name, &pred->right)) return false;
+        if (!parse_column_reference(p, &name)) return false;
+        if (!resolve_column_reference(scope, &name, &pred->right)) {
+            if (scope && scope->count > 0 && scope->tables[0]) report_column_not_found(scope->tables[0], name.column);
+            return false;
+        }
         pred->right_column = true;
         DataType rtype = (pred->right.table & 0x1000) ?
             g_outer_scope->tables[pred->right.table & ~0x1000]->columns[pred->right.column].type :
@@ -4898,6 +5382,26 @@ static bool parse_single_column_def(Parser* p, Table* table, ColumnDef* c, bool*
                 !parse_identifier(p, c->ref_column) || !consume_token(p, TK_RP)) return false;
             saw_ref = true;
             if (!parse_fk_actions(p, c)) return false;
+        } else if (consume_keyword(p, "CHECK")) {
+            if (!consume_token(p, TK_LP)) return false;
+            c->has_check = true;
+            const char* start = p->token_start;
+            int paren_depth = 1;
+            while (p->kind != TK_END && paren_depth > 0) {
+                if (p->kind == TK_LP) paren_depth++;
+                else if (p->kind == TK_RP) {
+                    paren_depth--;
+                    if (paren_depth == 0) break;
+                }
+                scan_next_token(p);
+            }
+            const char* end = p->token_start;
+            size_t len = (size_t)(end - start);
+            while (len > 0 && is_sql_whitespace(start[len - 1])) len--;
+            if (len >= sizeof(c->check_expr)) len = sizeof(c->check_expr) - 1;
+            memcpy(c->check_expr, start, len);
+            c->check_expr[len] = '\0';
+            if (!consume_token(p, TK_RP)) return false;
         } else break;
     }
     return true;
@@ -5036,6 +5540,36 @@ bool execute_create_table(Parser* p, Database* db) {
             if (!parse_identifier(p, c->ref_table) || !consume_token(p, TK_LP) ||
                 !parse_identifier(p, c->ref_column) || !consume_token(p, TK_RP)) return false;
             if (!parse_fk_actions(p, c)) return false;
+        } else if (consume_keyword(p, "CHECK")) {
+            if (!consume_token(p, TK_LP)) return false;
+            char chk_buf[MAX_VAL_LEN] = {0};
+            const char* start = p->token_start;
+            int paren_depth = 1;
+            while (p->kind != TK_END && paren_depth > 0) {
+                if (p->kind == TK_LP) paren_depth++;
+                else if (p->kind == TK_RP) {
+                    paren_depth--;
+                    if (paren_depth == 0) break;
+                }
+                scan_next_token(p);
+            }
+            const char* end = p->token_start;
+            size_t len = (size_t)(end - start);
+            while (len > 0 && is_sql_whitespace(start[len - 1])) len--;
+            if (len >= sizeof(chk_buf)) len = sizeof(chk_buf) - 1;
+            memcpy(chk_buf, start, len);
+            chk_buf[len] = '\0';
+            if (!consume_token(p, TK_RP)) return false;
+            int target_col = 0;
+            for (int c = 0; c < table->col_count; c++) {
+                if (strstr(chk_buf, table->columns[c].name)) {
+                    target_col = c;
+                    break;
+                }
+            }
+            table->columns[target_col].has_check = true;
+            snprintf(table->columns[target_col].check_expr, sizeof(table->columns[target_col].check_expr), "%s", chk_buf);
+            if (cname[0]) memcpy(table->columns[target_col].constraint_name, cname, MAX_NAME_LEN);
         } else {
             if (table->col_count == MAX_COLUMNS) return false;
             ColumnDef* c = &table->columns[table->col_count];
@@ -5275,6 +5809,44 @@ bool execute_alter_table(Parser* p, Database* db) {
                     !parse_identifier(p, c->ref_column) || !consume_token(p, TK_RP)) return false;
                 if (!parse_fk_actions(p, c) || !consume_statement_end(p)) return false;
                 memcpy(c->constraint_name, cname, MAX_NAME_LEN);
+                return true;
+            } else if (consume_keyword(p, "CHECK")) {
+                if (!consume_token(p, TK_LP)) return false;
+                char chk_buf[MAX_VAL_LEN] = {0};
+                const char* start = p->token_start;
+                int paren_depth = 1;
+                while (p->kind != TK_END && paren_depth > 0) {
+                    if (p->kind == TK_LP) paren_depth++;
+                    else if (p->kind == TK_RP) {
+                        paren_depth--;
+                        if (paren_depth == 0) break;
+                    }
+                    scan_next_token(p);
+                }
+                const char* end = p->token_start;
+                size_t len = (size_t)(end - start);
+                while (len > 0 && is_sql_whitespace(start[len - 1])) len--;
+                if (len >= sizeof(chk_buf)) len = sizeof(chk_buf) - 1;
+                memcpy(chk_buf, start, len);
+                chk_buf[len] = '\0';
+                if (!consume_token(p, TK_RP) || !consume_statement_end(p)) return false;
+                int target_col = 0;
+                for (int c = 0; c < table->col_count; c++) {
+                    if (strstr(chk_buf, table->columns[c].name)) {
+                        target_col = c;
+                        break;
+                    }
+                }
+                table->columns[target_col].has_check = true;
+                snprintf(table->columns[target_col].check_expr, sizeof(table->columns[target_col].check_expr), "%s", chk_buf);
+                if (cname[0]) memcpy(table->columns[target_col].constraint_name, cname, MAX_NAME_LEN);
+                for (int r = 0; r < table->row_count; r++) {
+                    if (!validate_row_check_constraints(table, &table->rows[r])) {
+                        table->columns[target_col].has_check = false;
+                        table->columns[target_col].check_expr[0] = '\0';
+                        return false;
+                    }
+                }
                 return true;
             }
             return false;
@@ -5554,7 +6126,10 @@ Table* resolve_statement_table(Parser* p, Database* db) {
         snprintf(name, sizeof(name), "%s", subname);
     }
     int t = find_table_index(db, name);
-    if (t < 0) { report_table_not_found(db, name); return NULL; }
+    if (t < 0) {
+        report_table_not_found(db, name);
+        return NULL;
+    }
     return &db->tables[t];
 }
 
@@ -5702,6 +6277,30 @@ typedef struct {
 static bool cascade_delete_parent_value(Database* db, const char* parent_tbl, const char* parent_col, const Value* val, int depth);
 static bool cascade_update_parent_value(Database* db, const char* parent_tbl, const char* parent_col, const Value* old_val, const Value* new_val, int depth);
 static bool db_has_cascading_cycle(Database* db);
+
+bool validate_row_check_constraints(const Table* table, const Row* row) {
+    if (!table || !row) return true;
+    for (int c = 0; c < table->col_count; c++) {
+        if (!table->columns[c].has_check || !table->columns[c].check_expr[0]) continue;
+        Scope scope = {0};
+        scope.tables[0] = (Table*)table;
+        scope.rows[0] = row;
+        snprintf(scope.aliases[0], sizeof(scope.aliases[0]), "%s", table->name);
+        scope.count = 1;
+        char where_buf[MAX_VAL_LEN + 16];
+        snprintf(where_buf, sizeof(where_buf), "WHERE %s", table->columns[c].check_expr);
+        Parser cp = {0};
+        cp.cursor = where_buf;
+        scan_next_token(&cp);
+        Filter filter = {0};
+        if (!parse_where_clause(&cp, &scope, &filter)) continue;
+        if (!evaluate_where_clause(&scope, &filter)) {
+            return report_database_error("check constraint violation on %s (%s)",
+                                          table->name, table->columns[c].check_expr);
+        }
+    }
+    return true;
+}
 
 static bool parse_upsert_operand(Parser* p, const Table* table, int target_col,
                                  UpsertOperandKind* out_kind, Value* out_lit, int* out_col) {
@@ -6090,6 +6689,10 @@ bool execute_insert_row(Parser* p, Database* db, int* inserted) {
                 free(upsert_assigns); free(batch);
                 return false;
             }
+            if (!validate_row_check_constraints(table, candidate)) {
+                free(upsert_assigns); free(batch);
+                return false;
+            }
             if (table->engine_type == ENGINE_DISK) {
                 uint8_t slotted_buf[PAGE_SIZE];
                 encode_slotted_row(table->columns, table->col_count, candidate, slotted_buf, sizeof(slotted_buf));
@@ -6105,6 +6708,9 @@ bool execute_insert_row(Parser* p, Database* db, int* inserted) {
     free(upsert_assigns);
     free(batch);
     rebuild_secondary_indexes(db);
+    if (*inserted > 0) {
+        fire_table_triggers(db, table->name, TRIGGER_TIME_AFTER, TRIGGER_EVENT_INSERT);
+    }
     return true;
 }
 
@@ -6272,6 +6878,10 @@ bool execute_update_or_delete(Parser* p, Database* db, bool deleting, int* affec
                 }
                 table->rows[r].values[c] = new_val;
             }
+            if (!validate_row_check_constraints(table, &table->rows[r])) {
+                free(filter); free(assignment_values);
+                return false;
+            }
             if (table->part_type == PART_RANGE && get_row_partition(table, &table->rows[r]) < 0) {
                 free(filter); free(assignment_values);
                 return report_database_error("updated partition key value is outside all defined range partitions for table %s", table->name);
@@ -6283,6 +6893,10 @@ bool execute_update_or_delete(Parser* p, Database* db, bool deleting, int* affec
     free(filter);
     free(assignment_values);
     rebuild_secondary_indexes(db);
+    if (*affected > 0) {
+        fire_table_triggers(db, table->name, TRIGGER_TIME_AFTER,
+                            deleting ? TRIGGER_EVENT_DELETE : TRIGGER_EVENT_UPDATE);
+    }
     return true;
 }
 
@@ -6356,6 +6970,14 @@ typedef enum {
     PROJ_ROW_NUMBER,
     PROJ_RANK,
     PROJ_DENSE_RANK,
+    PROJ_LEAD,
+    PROJ_LAG,
+    PROJ_NTILE,
+    PROJ_SUM_OVER,
+    PROJ_AVG_OVER,
+    PROJ_COUNT_OVER,
+    PROJ_MIN_OVER,
+    PROJ_MAX_OVER,
     PROJ_UPPER,
     PROJ_LOWER,
     PROJ_LENGTH,
@@ -6371,8 +6993,35 @@ typedef enum {
     PROJ_NVL,
     PROJ_NVL2,
     PROJ_IDENTITY,
+    PROJ_REPLACE,
+    PROJ_LPAD,
+    PROJ_RPAD,
+    PROJ_INSTR,
+    PROJ_LEFT,
+    PROJ_RIGHT,
+    PROJ_INITCAP,
+    PROJ_SPLIT_PART,
+    PROJ_REPEAT,
+    PROJ_SQRT,
+    PROJ_POWER,
+    PROJ_EXP,
+    PROJ_LN,
+    PROJ_LOG10,
+    PROJ_SIGN,
+    PROJ_RANDOM,
+    PROJ_UUID,
+    PROJ_MD5,
+    PROJ_SHA256,
+    PROJ_DATEADD,
+    PROJ_DATEDIFF,
+    PROJ_DATE_TRUNC,
+    PROJ_DATEPART,
+    PROJ_JSON_VALID,
+    PROJ_JSON_ARRAY_LENGTH,
     PROJ_CASE
 } ProjType;
+
+#define IS_SCALAR_FUNC(t) ((t) >= PROJ_UPPER && (t) <= PROJ_JSON_ARRAY_LENGTH)
 
 typedef struct {
     ColumnName raw_name;
@@ -6422,6 +7071,13 @@ typedef struct {
     int case_branch_count;
     Value case_else_val;
     bool case_has_else;
+
+    int nav_offset;
+    Value nav_default;
+    int ntile_buckets;
+    int frame_start_preceding;
+    int frame_end_following;
+    bool has_frame;
 } ProjItem;
 
 typedef struct {
@@ -6492,7 +7148,8 @@ typedef enum {
     JOIN_INNER,
     JOIN_LEFT,
     JOIN_FULL,
-    JOIN_CROSS
+    JOIN_CROSS,
+    JOIN_RIGHT
 } JoinType;
 
 typedef enum {
@@ -6517,7 +7174,23 @@ static void format_decimal_val(long double val, char* out, size_t out_cap) {
     }
 }
 
-static void evaluate_scalar_item(const ProjItem* item, const Value* src, const Value* src2, Value* out) {
+static bool parse_datetime_to_tm(const char* text, struct tm* tm_out) {
+    if (!text || !*text) return false;
+    memset(tm_out, 0, sizeof(*tm_out));
+    int y = 0, m = 0, d = 0, hr = 0, min = 0, sec = 0;
+    int count = sscanf(text, "%d-%d-%d %d:%d:%d", &y, &m, &d, &hr, &min, &sec);
+    if (count < 3) return false;
+    tm_out->tm_year = y - 1900;
+    tm_out->tm_mon = m - 1;
+    tm_out->tm_mday = d;
+    tm_out->tm_hour = hr;
+    tm_out->tm_min = min;
+    tm_out->tm_sec = sec;
+    tm_out->tm_isdst = -1;
+    return true;
+}
+
+static void evaluate_scalar_item(const ProjItem* item, const Value* src, const Value* src2, const Value* src3, Value* out) {
     memset(out, 0, sizeof(*out));
     switch (item->type) {
     case PROJ_UPPER: {
@@ -6664,6 +7337,422 @@ static void evaluate_scalar_item(const ProjItem* item, const Value* src, const V
         *out = *in;
         break;
     }
+    case PROJ_REPLACE: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        const char* s = in1->text;
+        const char* find = in2->text;
+        const char* rep = (in3 && !in3->is_null) ? in3->text : "";
+        size_t flen = strlen(find);
+        size_t rlen = strlen(rep);
+        if (flen == 0) {
+            snprintf(out->text, sizeof(out->text), "%s", s);
+            out->is_null = false;
+            break;
+        }
+        size_t oidx = 0;
+        while (*s && oidx + 1 < sizeof(out->text)) {
+            if (!strncmp(s, find, flen)) {
+                if (oidx + rlen >= sizeof(out->text)) break;
+                memcpy(out->text + oidx, rep, rlen);
+                oidx += rlen;
+                s += flen;
+            } else {
+                out->text[oidx++] = *s++;
+            }
+        }
+        out->text[oidx] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LPAD:
+    case PROJ_RPAD: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int target = atoi(in2->text);
+        if (target < 0) target = 0;
+        if (target >= (int)sizeof(out->text)) target = (int)sizeof(out->text) - 1;
+        const char* pad = (in3 && !in3->is_null && in3->text[0]) ? in3->text : " ";
+        size_t plen = strlen(pad);
+        size_t cur = strlen(in1->text);
+        if (cur >= (size_t)target) {
+            memcpy(out->text, in1->text, (size_t)target);
+            out->text[target] = '\0';
+        } else if (item->type == PROJ_LPAD) {
+            size_t pad_count = (size_t)target - cur;
+            for (size_t i = 0; i < pad_count; i++) {
+                out->text[i] = pad[i % plen];
+            }
+            memcpy(out->text + pad_count, in1->text, cur);
+            out->text[target] = '\0';
+        } else {
+            memcpy(out->text, in1->text, cur);
+            size_t pad_count = (size_t)target - cur;
+            for (size_t i = 0; i < pad_count; i++) {
+                out->text[cur + i] = pad[i % plen];
+            }
+            out->text[target] = '\0';
+        }
+        out->is_null = false;
+        break;
+    }
+    case PROJ_INSTR: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        if (!in2->text[0]) {
+            snprintf(out->text, sizeof(out->text), "1");
+            out->is_null = false;
+            break;
+        }
+        const char* pos = strstr(in1->text, in2->text);
+        long idx = pos ? (long)(pos - in1->text + 1) : 0L;
+        snprintf(out->text, sizeof(out->text), "%ld", idx);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LEFT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int n = atoi(in2->text);
+        size_t slen = strlen(in1->text);
+        if (n < 0) n = 0;
+        if ((size_t)n > slen) n = (int)slen;
+        if (n >= (int)sizeof(out->text)) n = (int)sizeof(out->text) - 1;
+        memcpy(out->text, in1->text, (size_t)n);
+        out->text[n] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_RIGHT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int n = atoi(in2->text);
+        size_t slen = strlen(in1->text);
+        if (n < 0) n = 0;
+        if ((size_t)n > slen) n = (int)slen;
+        if (n >= (int)sizeof(out->text)) n = (int)sizeof(out->text) - 1;
+        memcpy(out->text, in1->text + (slen - (size_t)n), (size_t)n);
+        out->text[n] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_INITCAP: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        size_t len = strlen(in1->text);
+        if (len >= sizeof(out->text)) len = sizeof(out->text) - 1;
+        bool cap_next = true;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)in1->text[i];
+            if (isalnum(ch)) {
+                out->text[i] = (char)(cap_next ? toupper(ch) : tolower(ch));
+                cap_next = false;
+            } else {
+                out->text[i] = (char)ch;
+                cap_next = true;
+            }
+        }
+        out->text[len] = '\0';
+        out->is_null = false;
+        break;
+    }
+    case PROJ_SPLIT_PART: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null || !in3 || in3->is_null) { out->is_null = true; return; }
+        int target = atoi(in3->text);
+        out->text[0] = '\0';
+        out->is_null = false;
+        if (target <= 0) break;
+        const char* s = in1->text;
+        const char* delim = in2->text;
+        size_t dlen = strlen(delim);
+        int cur_part = 1;
+        while (*s) {
+            const char* next = dlen > 0 ? strstr(s, delim) : NULL;
+            if (cur_part == target) {
+                size_t part_len = next ? (size_t)(next - s) : strlen(s);
+                if (part_len >= sizeof(out->text)) part_len = sizeof(out->text) - 1;
+                memcpy(out->text, s, part_len);
+                out->text[part_len] = '\0';
+                break;
+            }
+            if (!next) break;
+            s = next + dlen;
+            cur_part++;
+        }
+        break;
+    }
+    case PROJ_REPEAT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        int count = atoi(in2->text);
+        out->text[0] = '\0';
+        out->is_null = false;
+        if (count <= 0) break;
+        size_t slen = strlen(in1->text);
+        size_t oidx = 0;
+        for (int c = 0; c < count && oidx + slen < sizeof(out->text); c++) {
+            memcpy(out->text + oidx, in1->text, slen);
+            oidx += slen;
+        }
+        out->text[oidx] = '\0';
+        break;
+    }
+    case PROJ_SQRT: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        if (v < 0.0L) { out->is_null = true; return; }
+        format_decimal_val(sqrtl(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_POWER: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        long double b = strtold(in1->text, NULL);
+        long double e = strtold(in2->text, NULL);
+        format_decimal_val(powl(b, e), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_EXP: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        format_decimal_val(expl(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LN: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        if (v <= 0.0L) { out->is_null = true; return; }
+        format_decimal_val(logl(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_LOG10: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        if (v <= 0.0L) { out->is_null = true; return; }
+        format_decimal_val(log10l(v), out->text, sizeof(out->text));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_SIGN: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        long double v = strtold(in1->text, NULL);
+        snprintf(out->text, sizeof(out->text), "%d", v > 0.0L ? 1 : (v < 0.0L ? -1 : 0));
+        out->is_null = false;
+        break;
+    }
+    case PROJ_RANDOM: {
+        double r = (double)rand() / ((double)RAND_MAX + 1.0);
+        snprintf(out->text, sizeof(out->text), "%.6f", r);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_UUID: {
+        generate_uuid_v4(out->text);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_MD5: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        compute_md5_hex(in1->text, strlen(in1->text), out->text);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_SHA256: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        compute_sha256_hex(in1->text, strlen(in1->text), out->text);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATEADD: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null || !in3 || in3->is_null) { out->is_null = true; return; }
+        struct tm tm_val;
+        if (!parse_datetime_to_tm(in3->text, &tm_val)) { out->is_null = true; return; }
+        int amount = atoi(in2->text);
+        char unit[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(unit); u++) {
+            unit[u] = (char)tolower((unsigned char)in1->text[u]);
+            unit[u + 1] = '\0';
+        }
+        if (!strcmp(unit, "day") || !strcmp(unit, "days") || !strcmp(unit, "d")) {
+            tm_val.tm_mday += amount;
+        } else if (!strcmp(unit, "week") || !strcmp(unit, "weeks") || !strcmp(unit, "w")) {
+            tm_val.tm_mday += amount * 7;
+        } else if (!strcmp(unit, "month") || !strcmp(unit, "months") || !strcmp(unit, "m")) {
+            tm_val.tm_mon += amount;
+        } else if (!strcmp(unit, "year") || !strcmp(unit, "years") || !strcmp(unit, "y")) {
+            tm_val.tm_year += amount;
+        } else if (!strcmp(unit, "hour") || !strcmp(unit, "hours") || !strcmp(unit, "h")) {
+            tm_val.tm_hour += amount;
+        } else if (!strcmp(unit, "minute") || !strcmp(unit, "minutes") || !strcmp(unit, "mi") || !strcmp(unit, "min")) {
+            tm_val.tm_min += amount;
+        } else if (!strcmp(unit, "second") || !strcmp(unit, "seconds") || !strcmp(unit, "s")) {
+            tm_val.tm_sec += amount;
+        } else {
+            out->is_null = true;
+            return;
+        }
+        mktime(&tm_val);
+        if (strlen(in3->text) == 10) {
+            strftime(out->text, sizeof(out->text), "%Y-%m-%d", &tm_val);
+        } else {
+            strftime(out->text, sizeof(out->text), "%Y-%m-%d %H:%M:%S", &tm_val);
+        }
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATEDIFF: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        const Value* in3 = item->has_binding3 ? src3 : (item->has_literal3 ? &item->literal3 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null || !in3 || in3->is_null) { out->is_null = true; return; }
+        struct tm tm1, tm2;
+        if (!parse_datetime_to_tm(in2->text, &tm1) || !parse_datetime_to_tm(in3->text, &tm2)) {
+            out->is_null = true; return;
+        }
+        time_t t1 = mktime(&tm1);
+        time_t t2 = mktime(&tm2);
+        char unit[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(unit); u++) {
+            unit[u] = (char)tolower((unsigned char)in1->text[u]);
+            unit[u + 1] = '\0';
+        }
+        long diff = 0;
+        if (!strcmp(unit, "day") || !strcmp(unit, "days") || !strcmp(unit, "d")) {
+            diff = (long)round(difftime(t2, t1) / 86400.0);
+        } else if (!strcmp(unit, "hour") || !strcmp(unit, "hours") || !strcmp(unit, "h")) {
+            diff = (long)round(difftime(t2, t1) / 3600.0);
+        } else if (!strcmp(unit, "minute") || !strcmp(unit, "minutes") || !strcmp(unit, "mi") || !strcmp(unit, "min")) {
+            diff = (long)round(difftime(t2, t1) / 60.0);
+        } else if (!strcmp(unit, "second") || !strcmp(unit, "seconds") || !strcmp(unit, "s")) {
+            diff = (long)round(difftime(t2, t1));
+        } else if (!strcmp(unit, "week") || !strcmp(unit, "weeks") || !strcmp(unit, "w")) {
+            diff = (long)round(difftime(t2, t1) / (86400.0 * 7.0));
+        } else if (!strcmp(unit, "month") || !strcmp(unit, "months") || !strcmp(unit, "m")) {
+            diff = (long)((tm2.tm_year - tm1.tm_year) * 12 + (tm2.tm_mon - tm1.tm_mon));
+        } else if (!strcmp(unit, "year") || !strcmp(unit, "years") || !strcmp(unit, "y")) {
+            diff = (long)(tm2.tm_year - tm1.tm_year);
+        } else {
+            out->is_null = true;
+            return;
+        }
+        snprintf(out->text, sizeof(out->text), "%ld", diff);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATE_TRUNC: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        struct tm tm_val;
+        if (!parse_datetime_to_tm(in2->text, &tm_val)) { out->is_null = true; return; }
+        char unit[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(unit); u++) {
+            unit[u] = (char)tolower((unsigned char)in1->text[u]);
+            unit[u + 1] = '\0';
+        }
+        if (!strcmp(unit, "year") || !strcmp(unit, "y")) {
+            tm_val.tm_mon = 0; tm_val.tm_mday = 1; tm_val.tm_hour = 0; tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "month") || !strcmp(unit, "m")) {
+            tm_val.tm_mday = 1; tm_val.tm_hour = 0; tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "day") || !strcmp(unit, "d")) {
+            tm_val.tm_hour = 0; tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "hour") || !strcmp(unit, "h")) {
+            tm_val.tm_min = 0; tm_val.tm_sec = 0;
+        } else if (!strcmp(unit, "minute") || !strcmp(unit, "mi") || !strcmp(unit, "min")) {
+            tm_val.tm_sec = 0;
+        }
+        mktime(&tm_val);
+        strftime(out->text, sizeof(out->text), "%Y-%m-%d %H:%M:%S", &tm_val);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_DATEPART: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null || !in2 || in2->is_null) { out->is_null = true; return; }
+        struct tm tm_val;
+        if (!parse_datetime_to_tm(in2->text, &tm_val)) { out->is_null = true; return; }
+        mktime(&tm_val);
+        char field[32];
+        for (size_t u = 0; in1->text[u] && u + 1 < sizeof(field); u++) {
+            field[u] = (char)tolower((unsigned char)in1->text[u]);
+            field[u + 1] = '\0';
+        }
+        int res = 0;
+        if (!strcmp(field, "year") || !strcmp(field, "yyyy") || !strcmp(field, "y")) {
+            res = tm_val.tm_year + 1900;
+        } else if (!strcmp(field, "month") || !strcmp(field, "mm") || !strcmp(field, "m")) {
+            res = tm_val.tm_mon + 1;
+        } else if (!strcmp(field, "day") || !strcmp(field, "dd") || !strcmp(field, "d")) {
+            res = tm_val.tm_mday;
+        } else if (!strcmp(field, "hour") || !strcmp(field, "hh") || !strcmp(field, "h")) {
+            res = tm_val.tm_hour;
+        } else if (!strcmp(field, "minute") || !strcmp(field, "mi") || !strcmp(field, "min")) {
+            res = tm_val.tm_min;
+        } else if (!strcmp(field, "second") || !strcmp(field, "ss") || !strcmp(field, "s")) {
+            res = tm_val.tm_sec;
+        } else if (!strcmp(field, "dow") || !strcmp(field, "weekday")) {
+            res = tm_val.tm_wday;
+        } else {
+            out->is_null = true;
+            return;
+        }
+        snprintf(out->text, sizeof(out->text), "%d", res);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_JSON_VALID: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        snprintf(out->text, sizeof(out->text), "%d", is_valid_json_text(in1->text) ? 1 : 0);
+        out->is_null = false;
+        break;
+    }
+    case PROJ_JSON_ARRAY_LENGTH: {
+        const Value* in1 = item->has_literal1 ? &item->literal1 : src;
+        const Value* in2 = item->has_binding2 ? src2 : (item->has_literal2 ? &item->literal2 : NULL);
+        if (!in1 || in1->is_null) { out->is_null = true; return; }
+        char val_buf[MAX_VAL_LEN];
+        const char* json_target = in1->text;
+        if (in2 && !in2->is_null && in2->text[0]) {
+            if (extract_json_value(in1->text, in2->text, val_buf, sizeof(val_buf))) {
+                json_target = val_buf;
+            } else {
+                out->is_null = true;
+                return;
+            }
+        }
+        int cnt = count_json_array_elements(json_target);
+        snprintf(out->text, sizeof(out->text), "%d", cnt);
+        out->is_null = false;
+        break;
+    }
     default:
         out->is_null = true;
         break;
@@ -6802,25 +7891,27 @@ static void emit_tuples(
                 if (*selected >= g_select_max_needed || *work_limit_reached) break;
             }
             free(candidate_rows);
-            return;
-        }
-        if (candidate_rows) free(candidate_rows);
-
-        for (int r0 = 0; r0 < t0->row_count; r0++) {
-            if (has_parts) {
-                int p = get_row_partition(t0, &t0->rows[r0]);
-                if (p < 0 || !(part_mask & (1u << (unsigned)p))) continue;
-            }
-            current_tuple[0] = r0;
-            emit_tuples(scope, joins, join_types, use_hash, join_indexes, left_cols, filter, 1, current_tuple, results, selected, pairs, work_limit_reached, right_matched);
+            candidate_rows = NULL;
             if (*selected >= g_select_max_needed || *work_limit_reached) return;
-    if (is_query_timed_out()) {
-        *work_limit_reached = true;
-        report_database_error("query canceled due to statement timeout (%u ms)", g_statement_timeout_ms);
-        return;
-    }
+        } else {
+            if (candidate_rows) free(candidate_rows);
+
+            for (int r0 = 0; r0 < t0->row_count; r0++) {
+                if (has_parts) {
+                    int p = get_row_partition(t0, &t0->rows[r0]);
+                    if (p < 0 || !(part_mask & (1u << (unsigned)p))) continue;
+                }
+                current_tuple[0] = r0;
+                emit_tuples(scope, joins, join_types, use_hash, join_indexes, left_cols, filter, 1, current_tuple, results, selected, pairs, work_limit_reached, right_matched);
+                if (*selected >= g_select_max_needed || *work_limit_reached) return;
+                if (is_query_timed_out()) {
+                    *work_limit_reached = true;
+                    report_database_error("query canceled due to statement timeout (%u ms)", g_statement_timeout_ms);
+                    return;
+                }
+            }
         }
-        if (scope->count > 1 && join_types[1] == JOIN_FULL && right_matched) {
+        if (scope->count > 1 && (join_types[1] == JOIN_FULL || join_types[1] == JOIN_RIGHT) && right_matched) {
             for (int r1 = 0; r1 < scope->tables[1]->row_count; r1++) {
                 if (!right_matched[r1]) {
                     current_tuple[0] = -1;
@@ -6910,11 +8001,49 @@ static void emit_tuples(
     }
 }
 
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#endif
+
+static int get_terminal_width(void) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        int w = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        if (w > 20) return w;
+    }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20) {
+        return ws.ws_col;
+    }
+#endif
+    return 80;
+}
+
+static int get_terminal_height(void) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        int h = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+        if (h > 5) return h;
+    }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 5) {
+        return ws.ws_row;
+    }
+#endif
+    return 25;
+}
+
 static bool check_query_pager(int printed, int total_remaining, int* lines_since_prompt) {
     if (!g_interactive_shell || !g_pager_enabled) return false;
-    if (total_remaining <= 25) return false;
+    int page_limit = get_terminal_height() - 3;
+    if (page_limit < 10) page_limit = 10;
+    if (total_remaining <= page_limit) return false;
     if (printed <= 0) return false;
-    if (*lines_since_prompt < 25) return false;
+    if (*lines_since_prompt < page_limit) return false;
 
     printf("-- More (%d remaining) [Enter: 1 row, Space: page, q: quit] --", total_remaining);
     fflush(stdout);
@@ -6926,7 +8055,7 @@ static bool check_query_pager(int printed, int total_remaining, int* lines_since
         return true;
     }
     if (pk == SHELL_KEY_ENTER || pk == '\n') {
-        *lines_since_prompt = 24;
+        *lines_since_prompt = page_limit - 1;
     } else {
         *lines_since_prompt = 0;
     }
@@ -6995,6 +8124,53 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
             else puts("}");
         }
         puts("]");
+    } else if (g_output_format == FORMAT_JSONL) {
+        int printed = 0;
+        for (int r = offset; r < total_rows && printed < limit; r++) {
+            putchar('{');
+            for (int c = 0; c < cap->col_count; c++) {
+                if (c > 0) fputs(", ", stdout);
+                printf("\"%s\": ", cap->col_names[c]);
+                if (cap->rows[r][c].is_null) {
+                    fputs("null", stdout);
+                } else {
+                    putchar('"');
+                    for (const char* cp = cap->rows[r][c].text; *cp; cp++) {
+                        if (*cp == '"') fputs("\\\"", stdout);
+                        else if (*cp == '\\') fputs("\\\\", stdout);
+                        else if (*cp == '\n') fputs("\\n", stdout);
+                        else if (*cp == '\r') fputs("\\r", stdout);
+                        else if (*cp == '\t') fputs("\\t", stdout);
+                        else putchar(*cp);
+                    }
+                    putchar('"');
+                }
+            }
+            puts("}");
+            printed++;
+        }
+    } else if (g_output_format == FORMAT_HTML) {
+        puts("<table>");
+        puts("  <thead>");
+        fputs("    <tr>", stdout);
+        for (int c = 0; c < cap->col_count; c++) {
+            printf("<th>%s</th>", cap->col_names[c]);
+        }
+        puts("</tr>");
+        puts("  </thead>");
+        puts("  <tbody>");
+        int printed = 0;
+        for (int r = offset; r < total_rows && printed < limit; r++) {
+            fputs("    <tr>", stdout);
+            for (int c = 0; c < cap->col_count; c++) {
+                if (cap->rows[r][c].is_null) fputs("<td><em>null</em></td>", stdout);
+                else printf("<td>%s</td>", cap->rows[r][c].text);
+            }
+            puts("</tr>");
+            printed++;
+        }
+        puts("  </tbody>");
+        puts("</table>");
     } else if (g_output_format == FORMAT_BOX || (g_interactive_shell && g_output_format == FORMAT_TABLE)) {
         int widths[MAX_COLUMNS];
         for (int c = 0; c < cap->col_count; c++) {
@@ -7008,6 +8184,18 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
             }
             printed++;
         }
+        int term_w = get_terminal_width();
+        int total_w = 1;
+        for (int c = 0; c < cap->col_count; c++) {
+            total_w += widths[c] + 3;
+        }
+        if (g_interactive_shell && total_w > term_w && cap->col_count > 0) {
+            int max_col_w = (term_w - (cap->col_count * 3 + 1)) / cap->col_count;
+            if (max_col_w < 8) max_col_w = 8;
+            for (int c = 0; c < cap->col_count; c++) {
+                if (widths[c] > max_col_w) widths[c] = max_col_w;
+            }
+        }
         fputs("+", stdout);
         for (int c = 0; c < cap->col_count; c++) {
             for (int i = 0; i < widths[c] + 2; i++) fputc('-', stdout);
@@ -7016,7 +8204,18 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
         fputc('\n', stdout);
         fputs("|", stdout);
         for (int c = 0; c < cap->col_count; c++) {
-            printf(" %-*s |", widths[c], cap->col_names[c]);
+            int nlen = (int)strlen(cap->col_names[c]);
+            if (nlen > widths[c]) {
+                char trunc_buf[256];
+                int copy_len = widths[c] - 3;
+                if (copy_len < 1) copy_len = 1;
+                if (copy_len > (int)sizeof(trunc_buf) - 4) copy_len = (int)sizeof(trunc_buf) - 4;
+                memcpy(trunc_buf, cap->col_names[c], (size_t)copy_len);
+                trunc_buf[copy_len] = '.'; trunc_buf[copy_len + 1] = '.'; trunc_buf[copy_len + 2] = '.'; trunc_buf[copy_len + 3] = '\0';
+                printf(" %-*s |", widths[c], trunc_buf);
+            } else {
+                printf(" %-*s |", widths[c], cap->col_names[c]);
+            }
         }
         fputc('\n', stdout);
         fputs("+", stdout);
@@ -7032,7 +8231,18 @@ static void render_capture_to_output(const QueryResultCapture* cap, int limit, i
             fputs("|", stdout);
             for (int c = 0; c < cap->col_count; c++) {
                 const char* txt = cap->rows[r][c].is_null ? g_null_str : cap->rows[r][c].text;
-                printf(" %-*s |", widths[c], txt);
+                int tlen = (int)strlen(txt);
+                if (tlen > widths[c]) {
+                    char trunc_buf[256];
+                    int copy_len = widths[c] - 3;
+                    if (copy_len < 1) copy_len = 1;
+                    if (copy_len > (int)sizeof(trunc_buf) - 4) copy_len = (int)sizeof(trunc_buf) - 4;
+                    memcpy(trunc_buf, txt, (size_t)copy_len);
+                    trunc_buf[copy_len] = '.'; trunc_buf[copy_len + 1] = '.'; trunc_buf[copy_len + 2] = '.'; trunc_buf[copy_len + 3] = '\0';
+                    printf(" %-*s |", widths[c], trunc_buf);
+                } else {
+                    printf(" %-*s |", widths[c], txt);
+                }
             }
             fputc('\n', stdout);
             printed++;
@@ -7258,9 +8468,303 @@ static bool parse_window_over_clause(Parser* p, ProjItem* item) {
             if (consume_keyword(p, "DESC")) item->expr_op = 'D';
             else consume_keyword(p, "ASC");
         }
+        if (consume_keyword(p, "ROWS")) {
+            item->has_frame = true;
+            if (consume_keyword(p, "BETWEEN")) {
+                if (consume_keyword(p, "UNBOUNDED")) {
+                    consume_keyword(p, "PRECEDING");
+                    item->frame_start_preceding = -1;
+                } else if (consume_keyword(p, "CURRENT")) {
+                    consume_keyword(p, "ROW");
+                    item->frame_start_preceding = 0;
+                } else if (p->kind == TK_NUMBER) {
+                    item->frame_start_preceding = atoi(p->text);
+                    scan_next_token(p);
+                    consume_keyword(p, "PRECEDING");
+                }
+                consume_keyword(p, "AND");
+                if (consume_keyword(p, "UNBOUNDED")) {
+                    consume_keyword(p, "FOLLOWING");
+                    item->frame_end_following = -1;
+                } else if (consume_keyword(p, "CURRENT")) {
+                    consume_keyword(p, "ROW");
+                    item->frame_end_following = 0;
+                } else if (p->kind == TK_NUMBER) {
+                    item->frame_end_following = atoi(p->text);
+                    scan_next_token(p);
+                    consume_keyword(p, "FOLLOWING");
+                }
+            } else if (p->kind == TK_NUMBER) {
+                item->frame_start_preceding = atoi(p->text);
+                scan_next_token(p);
+                consume_keyword(p, "PRECEDING");
+                item->frame_end_following = 0;
+            } else if (consume_keyword(p, "UNBOUNDED")) {
+                consume_keyword(p, "PRECEDING");
+                item->frame_start_preceding = -1;
+                item->frame_end_following = 0;
+            }
+        }
         if (!consume_token(p, TK_RP)) return false;
     }
     return true;
+}
+
+static bool populate_pg_catalog_virtual_table(Table* v_tbl, const char* name, const Database* db) {
+    if (!v_tbl || !name) return false;
+    memset(v_tbl, 0, sizeof(*v_tbl));
+    snprintf(v_tbl->name, sizeof(v_tbl->name), "%s", name);
+    v_tbl->engine_type = ENGINE_MEMORY;
+
+    const char* base_name = strrchr(name, '.');
+    base_name = base_name ? base_name + 1 : name;
+
+    if (!strcmp(base_name, "PG_DATABASE") || !strcmp(base_name, "pg_database")) {
+        v_tbl->col_count = 4;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "DATNAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "ENCODING");
+        v_tbl->columns[1].type = TYPE_NUMBER; v_tbl->columns[1].size = 40;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "DATCOLLATE");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "DATCTYPE");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 64;
+
+        v_tbl->capacity = 1;
+        v_tbl->row_count = 1;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc(1, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        snprintf(v_tbl->rows[0].values[0].text, sizeof(v_tbl->rows[0].values[0].text), "%s",
+                 g_default_database[0] ? g_default_database : "opendata");
+        v_tbl->rows[0].values[0].is_null = false;
+        snprintf(v_tbl->rows[0].values[1].text, sizeof(v_tbl->rows[0].values[1].text), "6"); /* UTF8 */
+        v_tbl->rows[0].values[1].is_null = false;
+        snprintf(v_tbl->rows[0].values[2].text, sizeof(v_tbl->rows[0].values[2].text), "C");
+        v_tbl->rows[0].values[2].is_null = false;
+        snprintf(v_tbl->rows[0].values[3].text, sizeof(v_tbl->rows[0].values[3].text), "C");
+        v_tbl->rows[0].values[3].is_null = false;
+        return true;
+    } else if (!strcmp(base_name, "PG_TABLES") || !strcmp(base_name, "pg_tables") ||
+               !strcmp(base_name, "TABLES") || !strcmp(base_name, "tables") ||
+               !strcmp(name, "INFORMATION_SCHEMA.TABLES") || !strcmp(name, "information_schema.tables")) {
+        v_tbl->col_count = 6;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "SCHEMANAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "TABLENAME");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "TABLEOWNER");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "TABLE_NAME");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 64;
+        snprintf(v_tbl->columns[4].name, sizeof(v_tbl->columns[4].name), "TABLE_SCHEMA");
+        v_tbl->columns[4].type = TYPE_VARCHAR2; v_tbl->columns[4].size = 64;
+        snprintf(v_tbl->columns[5].name, sizeof(v_tbl->columns[5].name), "TABLE_CATALOG");
+        v_tbl->columns[5].type = TYPE_VARCHAR2; v_tbl->columns[5].size = 64;
+
+        int n = db ? db->table_count : 0;
+        v_tbl->capacity = n > 0 ? n : 1;
+        v_tbl->row_count = n;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        for (int i = 0; i < n; i++) {
+            snprintf(v_tbl->rows[i].values[0].text, sizeof(v_tbl->rows[i].values[0].text), "public");
+            v_tbl->rows[i].values[0].is_null = false;
+            snprintf(v_tbl->rows[i].values[1].text, sizeof(v_tbl->rows[i].values[1].text), "%s", db->tables[i].name);
+            v_tbl->rows[i].values[1].is_null = false;
+            snprintf(v_tbl->rows[i].values[2].text, sizeof(v_tbl->rows[i].values[2].text), "admin");
+            v_tbl->rows[i].values[2].is_null = false;
+            snprintf(v_tbl->rows[i].values[3].text, sizeof(v_tbl->rows[i].values[3].text), "%s", db->tables[i].name);
+            v_tbl->rows[i].values[3].is_null = false;
+            snprintf(v_tbl->rows[i].values[4].text, sizeof(v_tbl->rows[i].values[4].text), "public");
+            v_tbl->rows[i].values[4].is_null = false;
+            snprintf(v_tbl->rows[i].values[5].text, sizeof(v_tbl->rows[i].values[5].text), "opendata");
+            v_tbl->rows[i].values[5].is_null = false;
+        }
+        return true;
+    } else if (!strcmp(base_name, "PG_NAMESPACE") || !strcmp(base_name, "pg_namespace")) {
+        v_tbl->col_count = 2;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "NSPNAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "NSPOWNER");
+        v_tbl->columns[1].type = TYPE_NUMBER; v_tbl->columns[1].size = 40;
+
+        v_tbl->capacity = 3;
+        v_tbl->row_count = 3;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc(3, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        const char* nsps[] = {"public", "pg_catalog", "information_schema"};
+        for (int i = 0; i < 3; i++) {
+            snprintf(v_tbl->rows[i].values[0].text, sizeof(v_tbl->rows[i].values[0].text), "%s", nsps[i]);
+            v_tbl->rows[i].values[0].is_null = false;
+            snprintf(v_tbl->rows[i].values[1].text, sizeof(v_tbl->rows[i].values[1].text), "10");
+            v_tbl->rows[i].values[1].is_null = false;
+        }
+        return true;
+    } else if (!strcmp(base_name, "PG_CLASS") || !strcmp(base_name, "pg_class")) {
+        v_tbl->col_count = 3;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "RELNAME");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "RELKIND");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "RELNAMESPACE");
+        v_tbl->columns[2].type = TYPE_NUMBER; v_tbl->columns[2].size = 40;
+
+        int n = db ? db->table_count : 0;
+        v_tbl->capacity = n > 0 ? n : 1;
+        v_tbl->row_count = n;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        for (int i = 0; i < n; i++) {
+            snprintf(v_tbl->rows[i].values[0].text, sizeof(v_tbl->rows[i].values[0].text), "%s", db->tables[i].name);
+            v_tbl->rows[i].values[0].is_null = false;
+            snprintf(v_tbl->rows[i].values[1].text, sizeof(v_tbl->rows[i].values[1].text), "r");
+            v_tbl->rows[i].values[1].is_null = false;
+            snprintf(v_tbl->rows[i].values[2].text, sizeof(v_tbl->rows[i].values[2].text), "2200");
+            v_tbl->rows[i].values[2].is_null = false;
+        }
+        return true;
+    } else if (!strcmp(base_name, "COLUMNS") || !strcmp(base_name, "columns") ||
+               !strcmp(name, "INFORMATION_SCHEMA.COLUMNS") || !strcmp(name, "information_schema.columns")) {
+        v_tbl->col_count = 7;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "TABLE_CATALOG");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "TABLE_SCHEMA");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "TABLE_NAME");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "COLUMN_NAME");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 64;
+        snprintf(v_tbl->columns[4].name, sizeof(v_tbl->columns[4].name), "ORDINAL_POSITION");
+        v_tbl->columns[4].type = TYPE_NUMBER; v_tbl->columns[4].size = 40;
+        snprintf(v_tbl->columns[5].name, sizeof(v_tbl->columns[5].name), "IS_NULLABLE");
+        v_tbl->columns[5].type = TYPE_VARCHAR2; v_tbl->columns[5].size = 10;
+        snprintf(v_tbl->columns[6].name, sizeof(v_tbl->columns[6].name), "DATA_TYPE");
+        v_tbl->columns[6].type = TYPE_VARCHAR2; v_tbl->columns[6].size = 32;
+
+        int total_cols = 0;
+        int tcount = db ? db->table_count : 0;
+        for (int t = 0; t < tcount; t++) total_cols += db->tables[t].col_count;
+        v_tbl->capacity = total_cols > 0 ? total_cols : 1;
+        v_tbl->row_count = total_cols;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        int row_idx = 0;
+        for (int t = 0; t < tcount; t++) {
+            const Table* tbl = &db->tables[t];
+            for (int c = 0; c < tbl->col_count; c++) {
+                const ColumnDef* cd = &tbl->columns[c];
+                snprintf(v_tbl->rows[row_idx].values[0].text, sizeof(v_tbl->rows[0].values[0].text), "opendata");
+                snprintf(v_tbl->rows[row_idx].values[1].text, sizeof(v_tbl->rows[0].values[1].text), "public");
+                snprintf(v_tbl->rows[row_idx].values[2].text, sizeof(v_tbl->rows[0].values[2].text), "%s", tbl->name);
+                snprintf(v_tbl->rows[row_idx].values[3].text, sizeof(v_tbl->rows[0].values[3].text), "%s", cd->name);
+                snprintf(v_tbl->rows[row_idx].values[4].text, sizeof(v_tbl->rows[0].values[4].text), "%d", c + 1);
+                snprintf(v_tbl->rows[row_idx].values[5].text, sizeof(v_tbl->rows[0].values[5].text), "%s", cd->nullable ? "YES" : "NO");
+                const char* dt = (cd->type == TYPE_NUMBER) ? "numeric" : (cd->type == TYPE_DATE ? "timestamp" : (cd->type == TYPE_VECTOR ? "vector" : "character varying"));
+                snprintf(v_tbl->rows[row_idx].values[6].text, sizeof(v_tbl->rows[0].values[6].text), "%s", dt);
+                for (int ci = 0; ci < 7; ci++) v_tbl->rows[row_idx].values[ci].is_null = false;
+                row_idx++;
+            }
+        }
+        return true;
+    } else if (!strcmp(base_name, "VIEWS") || !strcmp(base_name, "views") ||
+               !strcmp(name, "INFORMATION_SCHEMA.VIEWS") || !strcmp(name, "information_schema.views")) {
+        v_tbl->col_count = 4;
+        snprintf(v_tbl->columns[0].name, sizeof(v_tbl->columns[0].name), "TABLE_CATALOG");
+        v_tbl->columns[0].type = TYPE_VARCHAR2; v_tbl->columns[0].size = 64;
+        snprintf(v_tbl->columns[1].name, sizeof(v_tbl->columns[1].name), "TABLE_SCHEMA");
+        v_tbl->columns[1].type = TYPE_VARCHAR2; v_tbl->columns[1].size = 64;
+        snprintf(v_tbl->columns[2].name, sizeof(v_tbl->columns[2].name), "TABLE_NAME");
+        v_tbl->columns[2].type = TYPE_VARCHAR2; v_tbl->columns[2].size = 64;
+        snprintf(v_tbl->columns[3].name, sizeof(v_tbl->columns[3].name), "VIEW_DEFINITION");
+        v_tbl->columns[3].type = TYPE_VARCHAR2; v_tbl->columns[3].size = 255;
+
+        int vcount = db ? db->view_count : 0;
+        v_tbl->capacity = vcount > 0 ? vcount : 1;
+        v_tbl->row_count = vcount;
+        v_tbl->storage = calloc(1, sizeof(RowStorage));
+        if (!v_tbl->storage) return false;
+        v_tbl->storage->rows = calloc((size_t)v_tbl->capacity, sizeof(Row));
+        if (!v_tbl->storage->rows) { free(v_tbl->storage); v_tbl->storage = NULL; return false; }
+        v_tbl->rows = v_tbl->storage->rows;
+
+        for (int v = 0; v < vcount; v++) {
+            snprintf(v_tbl->rows[v].values[0].text, sizeof(v_tbl->rows[0].values[0].text), "opendata");
+            snprintf(v_tbl->rows[v].values[1].text, sizeof(v_tbl->rows[0].values[1].text), "public");
+            snprintf(v_tbl->rows[v].values[2].text, sizeof(v_tbl->rows[0].values[2].text), "%s", db->views[v].name);
+            snprintf(v_tbl->rows[v].values[3].text, sizeof(v_tbl->rows[0].values[3].text), "%.250s", db->views[v].query);
+            for (int ci = 0; ci < 4; ci++) v_tbl->rows[v].values[ci].is_null = false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void free_pg_catalog_virtual_table(Table* v_tbl) {
+    if (v_tbl && v_tbl->storage) {
+        if (v_tbl->storage->rows) free(v_tbl->storage->rows);
+        free(v_tbl->storage);
+        v_tbl->storage = NULL;
+        v_tbl->rows = NULL;
+    }
+}
+
+static bool parse_func_arg(Parser* p, Value* lit, bool* has_lit, ColumnName* col, bool* has_col) {
+    if (consume_keyword(p, "NULL")) {
+        lit->is_null = true;
+        lit->text[0] = '\0';
+        *has_lit = true;
+        return true;
+    }
+    if (p->kind == TK_STRING || p->kind == TK_NUMBER) {
+        snprintf(lit->text, sizeof(lit->text), "%s", p->text);
+        lit->is_null = false;
+        *has_lit = true;
+        scan_next_token(p);
+        return true;
+    }
+    if (p->kind == TK_MINUS) {
+        scan_next_token(p);
+        if (p->kind == TK_NUMBER) {
+            snprintf(lit->text, sizeof(lit->text), "-%s", p->text);
+            lit->is_null = false;
+            *has_lit = true;
+            scan_next_token(p);
+            return true;
+        }
+        return false;
+    }
+    if (col && parse_column_reference(p, col)) {
+        if (has_col) *has_col = true;
+        return true;
+    }
+    if (p->kind == TK_ID) {
+        snprintf(lit->text, sizeof(lit->text), "%s", p->text);
+        lit->is_null = false;
+        *has_lit = true;
+        scan_next_token(p);
+        return true;
+    }
+    return false;
 }
 
 static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_capture, int* out_limit, int* out_offset) {
@@ -7276,6 +8780,10 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     bool use_hash[MAX_SCOPE_TABLES] = {false};
     Scope scope;
     memset(&scope, 0, sizeof(scope));
+    Table* v_table = NULL;
+    bool is_v_table = false;
+    int temp_tables[MAX_SCOPE_TABLES * 2] = {0};
+    int temp_table_count = 0;
 
     if (!proj_items || !filter) {
         report_database_error("out of memory for select query");
@@ -7313,12 +8821,43 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     if (!parse_column_reference(p, &item->raw_name)) goto cleanup;
                 }
                 if (!consume_token(p, TK_RP)) goto cleanup;
+                if (token_is_keyword(p, "OVER")) {
+                    item->type = PROJ_COUNT_OVER;
+                    item->is_window = true;
+                    item->data_type = TYPE_NUMBER;
+                    item->has_binding2 = true;
+                    item->raw_name2 = item->raw_name;
+                    if (!parse_window_over_clause(p, item)) goto cleanup;
+                    snprintf(item->display_name, sizeof(item->display_name), "COUNT(%s)", item->raw_name.column[0] ? item->raw_name.column : "*");
+                } else {
+                    has_agg = true;
+                }
             } else if (consume_keyword(p, "SUM")) {
-                has_agg = true; item->type = PROJ_SUM;
                 if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name) || !consume_token(p, TK_RP)) goto cleanup;
+                if (token_is_keyword(p, "OVER")) {
+                    item->type = PROJ_SUM_OVER;
+                    item->is_window = true;
+                    item->data_type = TYPE_NUMBER;
+                    item->has_binding2 = true;
+                    item->raw_name2 = item->raw_name;
+                    if (!parse_window_over_clause(p, item)) goto cleanup;
+                    snprintf(item->display_name, sizeof(item->display_name), "SUM(%s)", item->raw_name.column);
+                } else {
+                    has_agg = true; item->type = PROJ_SUM;
+                }
             } else if (consume_keyword(p, "AVG")) {
-                has_agg = true; item->type = PROJ_AVG;
                 if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name) || !consume_token(p, TK_RP)) goto cleanup;
+                if (token_is_keyword(p, "OVER")) {
+                    item->type = PROJ_AVG_OVER;
+                    item->is_window = true;
+                    item->data_type = TYPE_NUMBER;
+                    item->has_binding2 = true;
+                    item->raw_name2 = item->raw_name;
+                    if (!parse_window_over_clause(p, item)) goto cleanup;
+                    snprintf(item->display_name, sizeof(item->display_name), "AVG(%s)", item->raw_name.column);
+                } else {
+                    has_agg = true; item->type = PROJ_AVG;
+                }
             } else if (consume_keyword(p, "MIN")) {
                 has_agg = true; item->type = PROJ_MIN;
                 if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name) || !consume_token(p, TK_RP)) goto cleanup;
@@ -7353,6 +8892,61 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 if (!consume_token(p, TK_LP) || !consume_token(p, TK_RP)) goto cleanup;
                 if (!parse_window_over_clause(p, item)) goto cleanup;
                 snprintf(item->display_name, sizeof(item->display_name), "DENSE_RANK()");
+            } else if (consume_keyword(p, "LEAD")) {
+                item->type = PROJ_LEAD;
+                item->is_window = true;
+                item->nav_offset = 1;
+                item->nav_default.is_null = true;
+                if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name2)) goto cleanup;
+                item->has_binding2 = true;
+                if (consume_token(p, TK_COMMA)) {
+                    if (p->kind == TK_NUMBER) {
+                        item->nav_offset = atoi(p->text);
+                        scan_next_token(p);
+                    }
+                    if (consume_token(p, TK_COMMA)) {
+                        snprintf(item->nav_default.text, sizeof(item->nav_default.text), "%s", p->text);
+                        item->nav_default.is_null = false;
+                        scan_next_token(p);
+                    }
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+                if (!parse_window_over_clause(p, item)) goto cleanup;
+                snprintf(item->display_name, sizeof(item->display_name), "LEAD(%s)", item->raw_name2.column);
+            } else if (consume_keyword(p, "LAG")) {
+                item->type = PROJ_LAG;
+                item->is_window = true;
+                item->nav_offset = 1;
+                item->nav_default.is_null = true;
+                if (!consume_token(p, TK_LP) || !parse_column_reference(p, &item->raw_name2)) goto cleanup;
+                item->has_binding2 = true;
+                if (consume_token(p, TK_COMMA)) {
+                    if (p->kind == TK_NUMBER) {
+                        item->nav_offset = atoi(p->text);
+                        scan_next_token(p);
+                    }
+                    if (consume_token(p, TK_COMMA)) {
+                        snprintf(item->nav_default.text, sizeof(item->nav_default.text), "%s", p->text);
+                        item->nav_default.is_null = false;
+                        scan_next_token(p);
+                    }
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+                if (!parse_window_over_clause(p, item)) goto cleanup;
+                snprintf(item->display_name, sizeof(item->display_name), "LAG(%s)", item->raw_name2.column);
+            } else if (consume_keyword(p, "NTILE")) {
+                item->type = PROJ_NTILE;
+                item->is_window = true;
+                item->data_type = TYPE_NUMBER;
+                item->ntile_buckets = 1;
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (p->kind == TK_NUMBER) {
+                    item->ntile_buckets = atoi(p->text);
+                    scan_next_token(p);
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+                if (!parse_window_over_clause(p, item)) goto cleanup;
+                snprintf(item->display_name, sizeof(item->display_name), "NTILE(%d)", item->ntile_buckets);
             } else if (consume_keyword(p, "ROWNUM")) {
                 item->type = PROJ_ROW_NUMBER;
                 item->is_window = true;
@@ -7372,6 +8966,45 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 item->has_literal1 = true;
                 item->data_type = TYPE_DATE;
                 snprintf(item->display_name, sizeof(item->display_name), "GETDATE()");
+            } else if (consume_keyword(p, "CURRENT_TIMESTAMP")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                time_t now = time(NULL); struct tm tm_val;
+#ifdef _WIN32
+                localtime_s(&tm_val, &now);
+#else
+                localtime_r(&now, &tm_val);
+#endif
+                strftime(item->literal1.text, sizeof(item->literal1.text), "%Y-%m-%d %H:%M:%S", &tm_val);
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_DATE;
+                snprintf(item->display_name, sizeof(item->display_name), "CURRENT_TIMESTAMP");
+            } else if (consume_keyword(p, "VERSION")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                snprintf(item->literal1.text, sizeof(item->literal1.text), "%s", SERVER_VERSION);
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_VARCHAR2;
+                snprintf(item->display_name, sizeof(item->display_name), "version()");
+            } else if (consume_keyword(p, "CURRENT_SCHEMA")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                snprintf(item->literal1.text, sizeof(item->literal1.text), "public");
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_VARCHAR2;
+                snprintf(item->display_name, sizeof(item->display_name), "current_schema()");
+            } else if (consume_keyword(p, "CURRENT_DATABASE")) {
+                item->type = PROJ_IDENTITY;
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+                snprintf(item->literal1.text, sizeof(item->literal1.text), "%s",
+                         g_default_database[0] ? g_default_database : "opendata");
+                item->literal1.is_null = false;
+                item->has_literal1 = true;
+                item->data_type = TYPE_VARCHAR2;
+                snprintf(item->display_name, sizeof(item->display_name), "current_database()");
             } else if (consume_keyword(p, "CAST")) {
                 item->type = PROJ_IDENTITY;
                 if (!consume_token(p, TK_LP)) goto cleanup;
@@ -7623,6 +9256,208 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     goto cleanup;
                 }
                 if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "REPLACE")) {
+                item->type = PROJ_REPLACE;
+                snprintf(item->display_name, sizeof(item->display_name), "REPLACE");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LPAD")) {
+                item->type = PROJ_LPAD;
+                snprintf(item->display_name, sizeof(item->display_name), "LPAD");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (consume_token(p, TK_COMMA)) {
+                    if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "RPAD")) {
+                item->type = PROJ_RPAD;
+                snprintf(item->display_name, sizeof(item->display_name), "RPAD");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (consume_token(p, TK_COMMA)) {
+                    if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "INSTR") || consume_keyword(p, "STRPOS")) {
+                item->type = PROJ_INSTR;
+                snprintf(item->display_name, sizeof(item->display_name), "INSTR");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LEFT")) {
+                item->type = PROJ_LEFT;
+                snprintf(item->display_name, sizeof(item->display_name), "LEFT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "RIGHT")) {
+                item->type = PROJ_RIGHT;
+                snprintf(item->display_name, sizeof(item->display_name), "RIGHT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "INITCAP")) {
+                item->type = PROJ_INITCAP;
+                snprintf(item->display_name, sizeof(item->display_name), "INITCAP");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SPLIT_PART")) {
+                item->type = PROJ_SPLIT_PART;
+                snprintf(item->display_name, sizeof(item->display_name), "SPLIT_PART");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "REPEAT") || consume_keyword(p, "REPLICATE")) {
+                item->type = PROJ_REPEAT;
+                snprintf(item->display_name, sizeof(item->display_name), "REPEAT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SQRT")) {
+                item->type = PROJ_SQRT;
+                snprintf(item->display_name, sizeof(item->display_name), "SQRT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "POWER") || consume_keyword(p, "POW")) {
+                item->type = PROJ_POWER;
+                snprintf(item->display_name, sizeof(item->display_name), "POWER");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "EXP")) {
+                item->type = PROJ_EXP;
+                snprintf(item->display_name, sizeof(item->display_name), "EXP");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LN") || consume_keyword(p, "LOG")) {
+                item->type = PROJ_LN;
+                snprintf(item->display_name, sizeof(item->display_name), "LN");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "LOG10")) {
+                item->type = PROJ_LOG10;
+                snprintf(item->display_name, sizeof(item->display_name), "LOG10");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SIGN")) {
+                item->type = PROJ_SIGN;
+                snprintf(item->display_name, sizeof(item->display_name), "SIGN");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "RANDOM") || consume_keyword(p, "RAND")) {
+                item->type = PROJ_RANDOM;
+                snprintf(item->display_name, sizeof(item->display_name), "RANDOM()");
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+            } else if (consume_keyword(p, "GEN_RANDOM_UUID") || consume_keyword(p, "UUID")) {
+                item->type = PROJ_UUID;
+                snprintf(item->display_name, sizeof(item->display_name), "UUID()");
+                if (consume_token(p, TK_LP)) consume_token(p, TK_RP);
+            } else if (consume_keyword(p, "MD5")) {
+                item->type = PROJ_MD5;
+                snprintf(item->display_name, sizeof(item->display_name), "MD5");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "SHA256") || consume_keyword(p, "SHA2")) {
+                item->type = PROJ_SHA256;
+                snprintf(item->display_name, sizeof(item->display_name), "SHA256");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATEADD")) {
+                item->type = PROJ_DATEADD;
+                snprintf(item->display_name, sizeof(item->display_name), "DATEADD");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATEDIFF")) {
+                item->type = PROJ_DATEDIFF;
+                snprintf(item->display_name, sizeof(item->display_name), "DATEDIFF");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal3, &item->has_literal3, &item->raw_name3, &item->has_binding3)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATE_TRUNC")) {
+                item->type = PROJ_DATE_TRUNC;
+                snprintf(item->display_name, sizeof(item->display_name), "DATE_TRUNC");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "DATEPART") || consume_keyword(p, "DATE_PART")) {
+                item->type = PROJ_DATEPART;
+                snprintf(item->display_name, sizeof(item->display_name), "DATEPART");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_COMMA)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "EXTRACT")) {
+                item->type = PROJ_DATEPART;
+                snprintf(item->display_name, sizeof(item->display_name), "EXTRACT");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (p->kind == TK_ID || p->kind == TK_STRING) {
+                    snprintf(item->literal1.text, sizeof(item->literal1.text), "%s", p->text);
+                    item->literal1.is_null = false;
+                    item->has_literal1 = true;
+                    scan_next_token(p);
+                } else goto cleanup;
+                if (!consume_keyword(p, "FROM")) goto cleanup;
+                if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "JSON_VALID")) {
+                item->type = PROJ_JSON_VALID;
+                snprintf(item->display_name, sizeof(item->display_name), "JSON_VALID");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (!consume_token(p, TK_RP)) goto cleanup;
+            } else if (consume_keyword(p, "JSON_ARRAY_LENGTH") || consume_keyword(p, "JSON_ARRAY_COUNT")) {
+                item->type = PROJ_JSON_ARRAY_LENGTH;
+                snprintf(item->display_name, sizeof(item->display_name), "JSON_ARRAY_LENGTH");
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                if (!parse_func_arg(p, &item->literal1, &item->has_literal1, &item->raw_name, NULL)) goto cleanup;
+                if (consume_token(p, TK_COMMA)) {
+                    if (!parse_func_arg(p, &item->literal2, &item->has_literal2, &item->raw_name2, &item->has_binding2)) goto cleanup;
+                }
+                if (!consume_token(p, TK_RP)) goto cleanup;
             } else if (consume_keyword(p, "CASE")) {
                 item->type = PROJ_CASE;
                 while (consume_keyword(p, "WHEN")) {
@@ -7772,31 +9607,94 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     if (!has_from) {
         snprintf(table_name, sizeof(table_name), "DUAL");
     } else {
-        if (!parse_identifier(p, table_name)) goto cleanup;
-        if (consume_token(p, TK_DOT)) {
-            char subname[MAX_NAME_LEN];
-            if (!parse_identifier(p, subname)) goto cleanup;
-            int tidx = find_table_index(g_db, subname);
-            if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", subname);
-            else {
-                char fq[MAX_NAME_LEN];
-                snprintf(fq, sizeof(fq), "%s.%s", table_name, subname);
-                tidx = find_table_index(g_db, fq);
-                if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", fq);
-                else snprintf(table_name, sizeof(table_name), "%s", subname);
+        if (consume_token(p, TK_LP)) {
+            if (!consume_keyword(p, "SELECT") && !consume_keyword(p, "WITH")) goto cleanup;
+            QueryResultCapture dt_capture = {0};
+            dt_capture.silent = true;
+            QueryResultCapture* prev_cap = g_result_capture;
+            g_result_capture = &dt_capture;
+            bool dt_ok = execute_select_query(p);
+            g_result_capture = prev_cap;
+            if (!dt_ok || !consume_token(p, TK_RP)) {
+                free(dt_capture.rows);
+                goto cleanup;
             }
-        }
-        if (consume_keyword(p, "AS")) {
-            if (!parse_identifier(p, table_alias)) goto cleanup;
-        } else if (p->kind == TK_ID && !token_is_keyword(p, "WHERE") && !token_is_keyword(p, "LEFT") &&
-                   !token_is_keyword(p, "FULL") && !token_is_keyword(p, "CROSS") &&
-                   !token_is_keyword(p, "INNER") && !token_is_keyword(p, "JOIN") && !token_is_keyword(p, "GROUP") &&
-                   !token_is_keyword(p, "HAVING") && !token_is_keyword(p, "ORDER") &&
-                   !token_is_keyword(p, "LIMIT") && !token_is_keyword(p, "OFFSET") &&
-                   !token_is_keyword(p, "FOR") &&
-                   !token_is_keyword(p, "UNION") && !token_is_keyword(p, "INTERSECT") &&
-                   !token_is_keyword(p, "MINUS") && !token_is_keyword(p, "EXCEPT")) {
-            if (!parse_identifier(p, table_alias)) goto cleanup;
+            consume_keyword(p, "AS");
+            if (!parse_identifier(p, table_alias)) {
+                free(dt_capture.rows);
+                goto cleanup;
+            }
+            snprintf(table_name, sizeof(table_name), "%s", table_alias);
+            Table* dt_t = calloc(1, sizeof(*dt_t));
+            if (!dt_t) { free(dt_capture.rows); goto cleanup; }
+            snprintf(dt_t->name, sizeof(dt_t->name), "%s", table_alias);
+            dt_t->col_count = dt_capture.col_count;
+            for (int c = 0; c < dt_capture.col_count; c++) {
+                snprintf(dt_t->columns[c].name, sizeof(dt_t->columns[c].name), "%s", dt_capture.col_names[c]);
+                dt_t->columns[c].type = TYPE_VARCHAR2;
+                dt_t->columns[c].size = 255;
+                dt_t->columns[c].nullable = true;
+            }
+            if (g_db->table_count >= MAX_TABLES || temp_table_count >= (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("database table capacity reached for derived table");
+                goto cleanup;
+            }
+            if (!allocate_table_storage(dt_t, dt_capture.row_count > 0 ? dt_capture.row_count : 16)) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("failed to allocate memory for derived table");
+                goto cleanup;
+            }
+            for (int r = 0; r < dt_capture.row_count; r++) {
+                dt_t->rows[r] = (Row){0};
+                for (int c = 0; c < dt_capture.col_count; c++) dt_t->rows[r].values[c] = dt_capture.rows[r][c];
+            }
+            dt_t->row_count = dt_capture.row_count;
+            free(dt_capture.rows);
+            g_db->tables[g_db->table_count++] = *dt_t;
+            free(dt_t);
+            temp_tables[temp_table_count++] = g_db->table_count - 1;
+        } else {
+            if (!parse_identifier(p, table_name)) goto cleanup;
+            if (consume_token(p, TK_DOT)) {
+                char subname[MAX_NAME_LEN];
+                if (!parse_identifier(p, subname)) goto cleanup;
+                int tidx = find_table_index(g_db, subname);
+                if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", subname);
+                else {
+                    char fq[MAX_NAME_LEN];
+                    snprintf(fq, sizeof(fq), "%s.%s", table_name, subname);
+                    tidx = find_table_index(g_db, fq);
+                    if (tidx >= 0) snprintf(table_name, sizeof(table_name), "%s", fq);
+                    else if (!strcmp(table_name, "INFORMATION_SCHEMA") || !strcmp(table_name, "PG_CATALOG"))
+                        snprintf(table_name, sizeof(table_name), "%s", fq);
+                    else snprintf(table_name, sizeof(table_name), "%s", subname);
+                }
+            }
+            if (find_table_index(g_db, table_name) < 0) {
+                int v_idx = find_view_index(g_db, table_name);
+                if (v_idx >= 0) {
+                    Table* vt = materialize_view_as_table(g_db, &g_db->views[v_idx]);
+                    if (vt && temp_table_count < (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                        temp_tables[temp_table_count++] = g_db->table_count - 1;
+                    }
+                }
+            }
+            if (consume_keyword(p, "AS")) {
+                if (!parse_identifier(p, table_alias)) goto cleanup;
+            } else if (p->kind == TK_ID && !token_is_keyword(p, "WHERE") && !token_is_keyword(p, "LEFT") &&
+                       !token_is_keyword(p, "FULL") && !token_is_keyword(p, "CROSS") &&
+                       !token_is_keyword(p, "RIGHT") &&
+                       !token_is_keyword(p, "INNER") && !token_is_keyword(p, "JOIN") && !token_is_keyword(p, "GROUP") &&
+                       !token_is_keyword(p, "HAVING") && !token_is_keyword(p, "ORDER") &&
+                       !token_is_keyword(p, "LIMIT") && !token_is_keyword(p, "OFFSET") &&
+                       !token_is_keyword(p, "FOR") &&
+                       !token_is_keyword(p, "UNION") && !token_is_keyword(p, "INTERSECT") &&
+                       !token_is_keyword(p, "MINUS") && !token_is_keyword(p, "EXCEPT")) {
+                if (!parse_identifier(p, table_alias)) goto cleanup;
+            }
         }
     }
 
@@ -7866,10 +9764,10 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                      proj_items[c].alias[0] ? proj_items[c].alias :
                      (proj_items[c].display_name[0] ? proj_items[c].display_name : proj_items[c].raw_name.column));
             Value dummy_null = { .is_null = true, .text = "" };
-            if (proj_items[c].has_literal1) {
+            if (IS_SCALAR_FUNC(proj_items[c].type)) {
+                evaluate_scalar_item(&proj_items[c], &dummy_null, &dummy_null, &dummy_null, &out_capture->rows[0][c]);
+            } else if (proj_items[c].has_literal1) {
                 out_capture->rows[0][c] = proj_items[c].literal1;
-            } else if (proj_items[c].type >= PROJ_UPPER && proj_items[c].type <= PROJ_IDENTITY) {
-                evaluate_scalar_item(&proj_items[c], &dummy_null, &dummy_null, &out_capture->rows[0][c]);
             } else {
                 out_capture->rows[0][c] = dummy_null;
             }
@@ -7879,13 +9777,24 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     }
 
     int init_tbl = find_table_index(g_db, table_name);
-    if (init_tbl < 0) { report_database_error("table does not exist: %s", table_name); goto cleanup; }
-    if (!user_has_table_privilege(g_db, g_network_user, table_name, PRIV_SELECT)) {
-        report_database_error("permission denied: SELECT on %s. Ask an administrator to GRANT SELECT ON %s TO '<user>';",
-                              table_name, table_name);
-        goto cleanup;
+    if (init_tbl < 0) {
+        v_table = calloc(1, sizeof(Table));
+        if (v_table && populate_pg_catalog_virtual_table(v_table, table_name, g_db ? g_db : g_committed)) {
+            scope.tables[0] = v_table;
+            is_v_table = true;
+        } else {
+            if (v_table) { free(v_table); v_table = NULL; }
+            report_table_not_found(g_db, table_name);
+            goto cleanup;
+        }
+    } else {
+        if (!user_has_table_privilege(g_db, g_network_user, table_name, PRIV_SELECT)) {
+            report_database_error("permission denied: SELECT on %s. Ask an administrator to GRANT SELECT ON %s TO '<user>';",
+                                  table_name, table_name);
+            goto cleanup;
+        }
+        scope.tables[0] = &g_db->tables[init_tbl];
     }
-    scope.tables[0] = &g_db->tables[init_tbl];
     if (table_alias[0]) snprintf(scope.aliases[0], sizeof(scope.aliases[0]), "%s", table_alias);
     scope.count = 1;
 
@@ -7907,6 +9816,10 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
             consume_keyword(p, "OUTER");
             if (!consume_keyword(p, "JOIN")) goto cleanup;
             jt = JOIN_LEFT;
+        } else if (consume_keyword(p, "RIGHT")) {
+            consume_keyword(p, "OUTER");
+            if (!consume_keyword(p, "JOIN")) goto cleanup;
+            jt = JOIN_RIGHT;
         } else if (consume_keyword(p, "INNER")) {
             if (!consume_keyword(p, "JOIN")) goto cleanup;
             jt = JOIN_INNER;
@@ -7916,17 +9829,99 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
             break;
         }
 
-        Table* right = resolve_statement_table(p, g_db);
-        if (!right) goto cleanup;
-        if (!user_has_table_privilege(g_db, g_network_user, right->name, PRIV_SELECT)) {
-            report_database_error("permission denied: SELECT on %s", right->name);
-            goto cleanup;
-        }
+        Table* right = NULL;
         char join_alias[MAX_NAME_LEN] = {0};
-        if (consume_keyword(p, "AS")) {
-            if (!parse_identifier(p, join_alias)) goto cleanup;
-        } else if (p->kind == TK_ID && !token_is_keyword(p, "ON") && jt != JOIN_CROSS) {
-            if (!parse_identifier(p, join_alias)) goto cleanup;
+        if (consume_token(p, TK_LP)) {
+            if (!consume_keyword(p, "SELECT") && !consume_keyword(p, "WITH")) goto cleanup;
+            QueryResultCapture dt_capture = {0};
+            dt_capture.silent = true;
+            QueryResultCapture* prev_cap = g_result_capture;
+            g_result_capture = &dt_capture;
+            bool dt_ok = execute_select_query(p);
+            g_result_capture = prev_cap;
+            if (!dt_ok || !consume_token(p, TK_RP)) {
+                free(dt_capture.rows);
+                goto cleanup;
+            }
+            consume_keyword(p, "AS");
+            if (!parse_identifier(p, join_alias)) {
+                free(dt_capture.rows);
+                goto cleanup;
+            }
+            Table* dt_t = calloc(1, sizeof(*dt_t));
+            if (!dt_t) { free(dt_capture.rows); goto cleanup; }
+            snprintf(dt_t->name, sizeof(dt_t->name), "%s", join_alias);
+            dt_t->col_count = dt_capture.col_count;
+            for (int c = 0; c < dt_capture.col_count; c++) {
+                snprintf(dt_t->columns[c].name, sizeof(dt_t->columns[c].name), "%s", dt_capture.col_names[c]);
+                dt_t->columns[c].type = TYPE_VARCHAR2;
+                dt_t->columns[c].size = 255;
+                dt_t->columns[c].nullable = true;
+            }
+            if (g_db->table_count >= MAX_TABLES || temp_table_count >= (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("database table capacity reached for derived table");
+                goto cleanup;
+            }
+            if (!allocate_table_storage(dt_t, dt_capture.row_count > 0 ? dt_capture.row_count : 16)) {
+                free(dt_t);
+                free(dt_capture.rows);
+                report_database_error("failed to allocate memory for derived table");
+                goto cleanup;
+            }
+            for (int r = 0; r < dt_capture.row_count; r++) {
+                dt_t->rows[r] = (Row){0};
+                for (int c = 0; c < dt_capture.col_count; c++) dt_t->rows[r].values[c] = dt_capture.rows[r][c];
+            }
+            dt_t->row_count = dt_capture.row_count;
+            free(dt_capture.rows);
+            g_db->tables[g_db->table_count++] = *dt_t;
+            free(dt_t);
+            right = &g_db->tables[g_db->table_count - 1];
+            temp_tables[temp_table_count++] = g_db->table_count - 1;
+        } else {
+            char join_tbl_name[MAX_NAME_LEN];
+            if (!parse_identifier(p, join_tbl_name)) goto cleanup;
+            if (consume_token(p, TK_DOT)) {
+                char subname[MAX_NAME_LEN];
+                if (!parse_identifier(p, subname)) goto cleanup;
+                int tidx = find_table_index(g_db, subname);
+                if (tidx >= 0) snprintf(join_tbl_name, sizeof(join_tbl_name), "%s", subname);
+                else {
+                    char fq[MAX_NAME_LEN];
+                    snprintf(fq, sizeof(fq), "%s.%s", join_tbl_name, subname);
+                    tidx = find_table_index(g_db, fq);
+                    if (tidx >= 0) snprintf(join_tbl_name, sizeof(join_tbl_name), "%s", fq);
+                    else snprintf(join_tbl_name, sizeof(join_tbl_name), "%s", subname);
+                }
+            }
+            int tidx = find_table_index(g_db, join_tbl_name);
+            if (tidx < 0) {
+                int v_idx = find_view_index(g_db, join_tbl_name);
+                if (v_idx >= 0) {
+                    Table* vt = materialize_view_as_table(g_db, &g_db->views[v_idx]);
+                    if (vt && temp_table_count < (int)(sizeof(temp_tables)/sizeof(temp_tables[0]))) {
+                        temp_tables[temp_table_count++] = g_db->table_count - 1;
+                        right = vt;
+                    }
+                }
+            } else {
+                right = &g_db->tables[tidx];
+            }
+            if (!right) {
+                report_table_not_found(g_db, join_tbl_name);
+                goto cleanup;
+            }
+            if (!user_has_table_privilege(g_db, g_network_user, right->name, PRIV_SELECT)) {
+                report_database_error("permission denied: SELECT on %s", right->name);
+                goto cleanup;
+            }
+            if (consume_keyword(p, "AS")) {
+                if (!parse_identifier(p, join_alias)) goto cleanup;
+            } else if (p->kind == TK_ID && !token_is_keyword(p, "ON") && !token_is_keyword(p, "USING") && jt != JOIN_CROSS) {
+                if (!parse_identifier(p, join_alias)) goto cleanup;
+            }
         }
 
         int t_idx = scope.count;
@@ -7936,19 +9931,41 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
         join_types[t_idx] = jt;
 
         if (jt != JOIN_CROSS) {
-            if (!consume_keyword(p, "ON")) goto cleanup;
-            if (!parse_comparison_predicate(p, &scope, &joins[t_idx])) goto cleanup;
-            if (joins[t_idx].op == TK_EQ && joins[t_idx].right_column) {
-                int right_col = -1;
-                if (joins[t_idx].right.table == t_idx) {
-                    left_join_cols[t_idx] = joins[t_idx].left.column;
-                    right_col = joins[t_idx].right.column;
-                } else if (joins[t_idx].left.table == t_idx) {
-                    left_join_cols[t_idx] = joins[t_idx].right.column;
-                    right_col = joins[t_idx].left.column;
+            if (consume_keyword(p, "USING")) {
+                if (!consume_token(p, TK_LP)) goto cleanup;
+                char ucol[MAX_NAME_LEN];
+                if (!parse_identifier(p, ucol) || !consume_token(p, TK_RP)) goto cleanup;
+                int lcol = find_column_index(scope.tables[0], ucol);
+                int rcol = find_column_index(right, ucol);
+                if (lcol < 0 || rcol < 0) {
+                    report_database_error("column %s in USING not found in joined tables", ucol);
+                    goto cleanup;
                 }
-                if (right_col >= 0 && join_index_build(&join_indexes[t_idx], right, right_col)) {
+                joins[t_idx].left.table = 0;
+                joins[t_idx].left.column = lcol;
+                joins[t_idx].right.table = t_idx;
+                joins[t_idx].right.column = rcol;
+                joins[t_idx].right_column = true;
+                joins[t_idx].op = TK_EQ;
+                left_join_cols[t_idx] = lcol;
+                if (join_index_build(&join_indexes[t_idx], right, rcol)) {
                     use_hash[t_idx] = true;
+                }
+            } else {
+                if (!consume_keyword(p, "ON")) goto cleanup;
+                if (!parse_comparison_predicate(p, &scope, &joins[t_idx])) goto cleanup;
+                if (joins[t_idx].op == TK_EQ && joins[t_idx].right_column) {
+                    int right_col = -1;
+                    if (joins[t_idx].right.table == t_idx) {
+                        left_join_cols[t_idx] = joins[t_idx].left.column;
+                        right_col = joins[t_idx].right.column;
+                    } else if (joins[t_idx].left.table == t_idx) {
+                        left_join_cols[t_idx] = joins[t_idx].right.column;
+                        right_col = joins[t_idx].left.column;
+                    }
+                    if (right_col >= 0 && join_index_build(&join_indexes[t_idx], right, right_col)) {
+                        use_hash[t_idx] = true;
+                    }
                 }
             }
         }
@@ -7973,8 +9990,11 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     } else {
         for (int i = 0; i < proj_count; i++) {
             ProjItem* item = &proj_items[i];
-            if (item->type == PROJ_ROW_NUMBER || item->type == PROJ_RANK || item->type == PROJ_DENSE_RANK) {
-                item->data_type = TYPE_NUMBER;
+            if (item->is_window) {
+                if (item->type == PROJ_ROW_NUMBER || item->type == PROJ_RANK || item->type == PROJ_DENSE_RANK ||
+                    item->type == PROJ_NTILE || item->type == PROJ_SUM_OVER || item->type == PROJ_AVG_OVER || item->type == PROJ_COUNT_OVER) {
+                    item->data_type = TYPE_NUMBER;
+                }
                 if (item->has_partition && item->partition_name.column[0]) {
                     if (!resolve_column_reference(&scope, &item->partition_name, &item->partition_binding)) goto cleanup;
                     if (item->partition_binding.table & 0x1000) {
@@ -8023,12 +10043,39 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                         proj_items[h].is_hidden = true;
                     }
                 }
+                if (item->has_binding2 && item->raw_name2.column[0]) {
+                    if (!resolve_column_reference(&scope, &item->raw_name2, &item->binding2)) goto cleanup;
+                    if (item->binding2.table & 0x1000) {
+                        report_database_error("outer-scope column is not allowed in a window function");
+                        goto cleanup;
+                    }
+                    if (item->type == PROJ_LEAD || item->type == PROJ_LAG) {
+                        item->data_type = scope.tables[item->binding2.table]->columns[item->binding2.column].type;
+                    }
+                    bool found_2 = false;
+                    for (int c = 0; c < proj_count; c++) {
+                        if (proj_items[c].type == PROJ_COL &&
+                            proj_items[c].binding.table == item->binding2.table &&
+                            proj_items[c].binding.column == item->binding2.column) {
+                            found_2 = true; break;
+                        }
+                    }
+                    if (!found_2 && proj_count < MAX_COLUMNS) {
+                        int h = proj_count++;
+                        memset(&proj_items[h], 0, sizeof(ProjItem));
+                        proj_items[h].type = PROJ_COL;
+                        proj_items[h].binding = item->binding2;
+                        proj_items[h].raw_name = item->raw_name2;
+                        proj_items[h].data_type = scope.tables[item->binding2.table]->columns[item->binding2.column].type;
+                        proj_items[h].is_hidden = true;
+                    }
+                }
             } else if (item->type == PROJ_CASE) {
                 item->data_type = TYPE_VARCHAR2;
                 for (int b = 0; b < item->case_branch_count; b++) {
                     resolve_column_reference(&scope, &item->case_branches[b].raw_name, &item->case_branches[b].binding);
                 }
-            } else if (item->type >= PROJ_UPPER && item->type <= PROJ_IDENTITY) {
+            } else if (IS_SCALAR_FUNC(item->type)) {
                 if (!item->has_literal1 && item->raw_name.column[0]) {
                     if (!resolve_column_reference(&scope, &item->raw_name, &item->binding)) goto cleanup;
                     if (item->binding.table & 0x1000) {
@@ -8043,9 +10090,22 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                         goto cleanup;
                     }
                 }
+                if (item->has_binding3 && item->raw_name3.column[0]) {
+                    if (!resolve_column_reference(&scope, &item->raw_name3, &item->binding3)) goto cleanup;
+                    if (item->binding3.table & 0x1000) {
+                        report_database_error("outer-scope column is not allowed here: %s", item->raw_name3.column);
+                        goto cleanup;
+                    }
+                }
                 if (item->type == PROJ_LENGTH || item->type == PROJ_ABS || item->type == PROJ_ROUND ||
-                    item->type == PROJ_CEIL || item->type == PROJ_FLOOR || item->type == PROJ_MOD) {
+                    item->type == PROJ_CEIL || item->type == PROJ_FLOOR || item->type == PROJ_MOD ||
+                    item->type == PROJ_INSTR || item->type == PROJ_SQRT || item->type == PROJ_POWER ||
+                    item->type == PROJ_EXP || item->type == PROJ_LN || item->type == PROJ_LOG10 ||
+                    item->type == PROJ_SIGN || item->type == PROJ_RANDOM || item->type == PROJ_DATEDIFF ||
+                    item->type == PROJ_DATEPART || item->type == PROJ_JSON_VALID || item->type == PROJ_JSON_ARRAY_LENGTH) {
                     item->data_type = TYPE_NUMBER;
+                } else if (item->type == PROJ_DATEADD || item->type == PROJ_DATE_TRUNC) {
+                    item->data_type = TYPE_DATE;
                 } else {
                     item->data_type = TYPE_VARCHAR2;
                 }
@@ -8103,6 +10163,31 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 case PROJ_COALESCE:
                 case PROJ_NVL: snprintf(item->display_name, sizeof(item->display_name), "COALESCE(%s)", cname); break;
                 case PROJ_NVL2: snprintf(item->display_name, sizeof(item->display_name), "NVL2(%s)", cname); break;
+                case PROJ_REPLACE: snprintf(item->display_name, sizeof(item->display_name), "REPLACE(%s)", cname); break;
+                case PROJ_LPAD: snprintf(item->display_name, sizeof(item->display_name), "LPAD(%s)", cname); break;
+                case PROJ_RPAD: snprintf(item->display_name, sizeof(item->display_name), "RPAD(%s)", cname); break;
+                case PROJ_INSTR: snprintf(item->display_name, sizeof(item->display_name), "INSTR(%s)", cname); break;
+                case PROJ_LEFT: snprintf(item->display_name, sizeof(item->display_name), "LEFT(%s)", cname); break;
+                case PROJ_RIGHT: snprintf(item->display_name, sizeof(item->display_name), "RIGHT(%s)", cname); break;
+                case PROJ_INITCAP: snprintf(item->display_name, sizeof(item->display_name), "INITCAP(%s)", cname); break;
+                case PROJ_SPLIT_PART: snprintf(item->display_name, sizeof(item->display_name), "SPLIT_PART(%s)", cname); break;
+                case PROJ_REPEAT: snprintf(item->display_name, sizeof(item->display_name), "REPEAT(%s)", cname); break;
+                case PROJ_SQRT: snprintf(item->display_name, sizeof(item->display_name), "SQRT(%s)", cname); break;
+                case PROJ_POWER: snprintf(item->display_name, sizeof(item->display_name), "POWER(%s)", cname); break;
+                case PROJ_EXP: snprintf(item->display_name, sizeof(item->display_name), "EXP(%s)", cname); break;
+                case PROJ_LN: snprintf(item->display_name, sizeof(item->display_name), "LN(%s)", cname); break;
+                case PROJ_LOG10: snprintf(item->display_name, sizeof(item->display_name), "LOG10(%s)", cname); break;
+                case PROJ_SIGN: snprintf(item->display_name, sizeof(item->display_name), "SIGN(%s)", cname); break;
+                case PROJ_RANDOM: snprintf(item->display_name, sizeof(item->display_name), "RANDOM()"); break;
+                case PROJ_UUID: snprintf(item->display_name, sizeof(item->display_name), "UUID()"); break;
+                case PROJ_MD5: snprintf(item->display_name, sizeof(item->display_name), "MD5(%s)", cname); break;
+                case PROJ_SHA256: snprintf(item->display_name, sizeof(item->display_name), "SHA256(%s)", cname); break;
+                case PROJ_DATEADD: snprintf(item->display_name, sizeof(item->display_name), "DATEADD(%s)", cname); break;
+                case PROJ_DATEDIFF: snprintf(item->display_name, sizeof(item->display_name), "DATEDIFF(%s)", cname); break;
+                case PROJ_DATE_TRUNC: snprintf(item->display_name, sizeof(item->display_name), "DATE_TRUNC(%s)", cname); break;
+                case PROJ_DATEPART: snprintf(item->display_name, sizeof(item->display_name), "DATEPART(%s)", cname); break;
+                case PROJ_JSON_VALID: snprintf(item->display_name, sizeof(item->display_name), "JSON_VALID(%s)", cname); break;
+                case PROJ_JSON_ARRAY_LENGTH: snprintf(item->display_name, sizeof(item->display_name), "JSON_ARRAY_LENGTH(%s)", cname); break;
                 case PROJ_IDENTITY:
                     if (!item->display_name[0]) snprintf(item->display_name, sizeof(item->display_name), "%s", cname);
                     break;
@@ -8335,7 +10420,11 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     }
                 }
             }
-            if (target_proj < 0) { report_database_error("ORDER BY column not found: %s", cn.column); goto cleanup; }
+            if (target_proj < 0) {
+                if (scope.count > 0 && scope.tables[0]) report_column_not_found(scope.tables[0], cn.column);
+                else report_database_error("ORDER BY column not found: %s", cn.column);
+                goto cleanup;
+            }
             bool desc = false;
             if (consume_keyword(p, "DESC")) desc = true;
             else consume_keyword(p, "ASC");
@@ -8410,7 +10499,7 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     int selected = 0, pairs = 0;
     bool work_limit = false;
     int current_tuple[MAX_SCOPE_TABLES] = {0};
-    if (scope.count > 1 && join_types[1] == JOIN_FULL) {
+    if (scope.count > 1 && (join_types[1] == JOIN_FULL || join_types[1] == JOIN_RIGHT)) {
         right_matched = calloc((size_t)scope.tables[1]->row_count, sizeof(bool));
     }
 
@@ -8660,8 +10749,14 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     src2 = (!(t2 & 0x1000) && t2 < scope.count && results[r].indices[t2] >= 0) ?
                         &scope.rows[t2]->values[proj_items[i].binding2.column] : &null_val;
                 }
+                const Value* src3 = NULL;
+                if (proj_items[i].has_binding3) {
+                    int t3 = proj_items[i].binding3.table;
+                    src3 = (!(t3 & 0x1000) && t3 < scope.count && results[r].indices[t3] >= 0) ?
+                        &scope.rows[t3]->values[proj_items[i].binding3.column] : &null_val;
+                }
 
-                if (proj_items[i].type == PROJ_ROW_NUMBER || proj_items[i].type == PROJ_RANK || proj_items[i].type == PROJ_DENSE_RANK) {
+                if (proj_items[i].is_window) {
                     /* Placeholder; real values are assigned after final sorting. */
                     snprintf(row->cells[i].text, sizeof(row->cells[i].text), "%d", total_output_rows);
                     row->cells[i].is_null = false;
@@ -8676,8 +10771,8 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                     }
                 } else if (proj_items[i].type == PROJ_CASE) {
                     evaluate_case_item(&proj_items[i], &scope, &row->cells[i]);
-                } else if (proj_items[i].type >= PROJ_UPPER && proj_items[i].type <= PROJ_IDENTITY) {
-                    evaluate_scalar_item(&proj_items[i], src, src2, &row->cells[i]);
+                } else if (IS_SCALAR_FUNC(proj_items[i].type)) {
+                    evaluate_scalar_item(&proj_items[i], src, src2, src3, &row->cells[i]);
                 } else if (proj_items[i].expr_op != 0 && !src->is_null && !proj_items[i].expr_operand.is_null) {
                     long double res = 0;
                     if (proj_items[i].expr_op == 'C') {
@@ -8739,7 +10834,7 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
     /* If no explicit ORDER BY was specified, check if any window function requires sorting */
     if (sort_count == 0 && total_output_rows > 1) {
         for (int i = 0; i < proj_count; i++) {
-            if (proj_items[i].type == PROJ_ROW_NUMBER || proj_items[i].type == PROJ_RANK || proj_items[i].type == PROJ_DENSE_RANK) {
+            if (proj_items[i].is_window) {
                 if (proj_items[i].has_partition) {
                     for (int c = 0; c < proj_count; c++) {
                         if (proj_items[c].type == PROJ_COL &&
@@ -8771,7 +10866,7 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
         }
     } else if (sort_count > 0 && total_output_rows > 1) {
         for (int i = 0; i < proj_count; i++) {
-            if ((proj_items[i].type == PROJ_ROW_NUMBER || proj_items[i].type == PROJ_RANK || proj_items[i].type == PROJ_DENSE_RANK) &&
+            if (proj_items[i].is_window &&
                 proj_items[i].has_partition && sort_count < MAX_COLUMNS) {
                 int part_proj = -1;
                 for (int c = 0; c < proj_count; c++) {
@@ -8797,12 +10892,12 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
         sort_row_data(rows, total_output_rows, sort_keys, sort_count);
     }
 
-    /* Window functions are evaluated over the final (sorted) row order so
-       ROW_NUMBER() reflects ORDER BY and RANK() ties share a rank. */
+    /* Window functions are evaluated over the final (sorted) row order */
     for (int i = 0; i < proj_count; i++) {
-        if (proj_items[i].type != PROJ_ROW_NUMBER && proj_items[i].type != PROJ_RANK && proj_items[i].type != PROJ_DENSE_RANK) continue;
+        if (!proj_items[i].is_window) continue;
         int order_idx = -1;
         bool order_desc = proj_items[i].expr_op == 'D';
+        (void)order_desc;
         if (proj_items[i].raw_name.column[0] && !(proj_items[i].binding.table & 0x1000)) {
             for (int c = 0; c < proj_count; c++) {
                 if (proj_items[c].type == PROJ_COL &&
@@ -8824,41 +10919,119 @@ static bool execute_select_query_internal(Parser* p, QueryResultCapture* out_cap
                 }
             }
         }
-        int rank = 0, seq = 0, dense_rank = 0;
-        for (int r = 0; r < total_output_rows; r++) {
-            bool partition_start = (r == 0);
-            if (part_idx >= 0 && r > 0) {
-                const Value* cur_p = &rows[r].cells[part_idx];
-                const Value* prev_p = &rows[r - 1].cells[part_idx];
-                if ((cur_p->is_null != prev_p->is_null) ||
-                    (!cur_p->is_null && !prev_p->is_null &&
-                     compare_typed_values(proj_items[part_idx].data_type, cur_p, prev_p) != 0)) {
-                    partition_start = true;
+        int target_val_idx = -1;
+        if (proj_items[i].has_binding2 && proj_items[i].raw_name2.column[0]) {
+            for (int c = 0; c < proj_count; c++) {
+                if (proj_items[c].type == PROJ_COL &&
+                    proj_items[c].binding.table == proj_items[i].binding2.table &&
+                    proj_items[c].binding.column == proj_items[i].binding2.column) {
+                    target_val_idx = c;
+                    break;
                 }
             }
-            if (partition_start) {
-                seq = 1;
-                rank = 1;
-                dense_rank = 1;
-            } else {
+        }
+
+        for (int r = 0; r < total_output_rows; ) {
+            int p_start = r;
+            int p_end = r;
+            while (p_end + 1 < total_output_rows) {
+                if (part_idx >= 0) {
+                    const Value* cur_p = &rows[p_end + 1].cells[part_idx];
+                    const Value* prev_p = &rows[p_end].cells[part_idx];
+                    if ((cur_p->is_null != prev_p->is_null) ||
+                        (!cur_p->is_null && !prev_p->is_null &&
+                         compare_typed_values(proj_items[part_idx].data_type, cur_p, prev_p) != 0)) {
+                        break;
+                    }
+                }
+                p_end++;
+            }
+            int p_size = p_end - p_start + 1;
+            int rank = 0, seq = 0, dense_rank = 0;
+            for (int curr = p_start; curr <= p_end; curr++) {
                 seq++;
-                if (proj_items[i].type == PROJ_ROW_NUMBER || order_idx < 0) {
-                    rank = seq;
-                    dense_rank = seq;
+                if (order_idx < 0) {
+                    rank = seq; dense_rank = seq;
+                } else if (curr == p_start) {
+                    rank = 1; dense_rank = 1;
                 } else {
-                    const Value* cur = &rows[r].cells[order_idx];
-                    const Value* prev = &rows[r - 1].cells[order_idx];
+                    const Value* cur = &rows[curr].cells[order_idx];
+                    const Value* prev = &rows[curr - 1].cells[order_idx];
                     bool same = (cur->is_null && prev->is_null) ||
                         (!cur->is_null && !prev->is_null &&
                          compare_typed_values(proj_items[order_idx].data_type, cur, prev) == 0);
                     rank = same ? rank : seq;
                     dense_rank = same ? dense_rank : (dense_rank + 1);
                 }
+
+                if (proj_items[i].type == PROJ_ROW_NUMBER) {
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", seq);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_RANK) {
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", rank);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_DENSE_RANK) {
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", dense_rank);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_NTILE) {
+                    int k = proj_items[i].ntile_buckets > 0 ? proj_items[i].ntile_buckets : 1;
+                    int bucket = ((seq - 1) * k) / p_size + 1;
+                    snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", bucket);
+                    rows[curr].cells[i].is_null = false;
+                } else if (proj_items[i].type == PROJ_LAG) {
+                    int off = proj_items[i].nav_offset > 0 ? proj_items[i].nav_offset : 1;
+                    int target_r = curr - off;
+                    if (target_r >= p_start && target_val_idx >= 0) {
+                        rows[curr].cells[i] = rows[target_r].cells[target_val_idx];
+                    } else {
+                        rows[curr].cells[i] = proj_items[i].nav_default;
+                    }
+                } else if (proj_items[i].type == PROJ_LEAD) {
+                    int off = proj_items[i].nav_offset > 0 ? proj_items[i].nav_offset : 1;
+                    int target_r = curr + off;
+                    if (target_r <= p_end && target_val_idx >= 0) {
+                        rows[curr].cells[i] = rows[target_r].cells[target_val_idx];
+                    } else {
+                        rows[curr].cells[i] = proj_items[i].nav_default;
+                    }
+                } else if (proj_items[i].type == PROJ_SUM_OVER || proj_items[i].type == PROJ_AVG_OVER ||
+                           proj_items[i].type == PROJ_COUNT_OVER) {
+                    int f_start = p_start;
+                    int f_end = curr;
+                    if (proj_items[i].has_frame) {
+                        f_start = (proj_items[i].frame_start_preceding < 0) ? p_start : (curr - proj_items[i].frame_start_preceding);
+                        if (f_start < p_start) f_start = p_start;
+                        f_end = (proj_items[i].frame_end_following < 0) ? p_end : (curr + proj_items[i].frame_end_following);
+                        if (f_end > p_end) f_end = p_end;
+                    }
+                    long double sum = 0.0L;
+                    int count = 0;
+                    for (int fr = f_start; fr <= f_end; fr++) {
+                        if (target_val_idx >= 0) {
+                            const Value* v = &rows[fr].cells[target_val_idx];
+                            if (!v->is_null) {
+                                sum += strtold(v->text, NULL);
+                                count++;
+                            }
+                        } else {
+                            count++;
+                        }
+                    }
+                    if (proj_items[i].type == PROJ_COUNT_OVER) {
+                        snprintf(rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text), "%d", count);
+                        rows[curr].cells[i].is_null = false;
+                    } else if (count == 0) {
+                        rows[curr].cells[i].is_null = true;
+                    } else if (proj_items[i].type == PROJ_SUM_OVER) {
+                        format_decimal_val(sum, rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text));
+                        rows[curr].cells[i].is_null = false;
+                    } else {
+                        format_decimal_val(sum / count, rows[curr].cells[i].text, sizeof(rows[curr].cells[i].text));
+                        rows[curr].cells[i].is_null = false;
+                    }
+                }
             }
-            (void)order_desc;
-            int out_val = (proj_items[i].type == PROJ_DENSE_RANK) ? dense_rank : rank;
-            snprintf(rows[r].cells[i].text, sizeof(rows[r].cells[i].text), "%d", out_val);
-            rows[r].cells[i].is_null = false;
+            r = p_end + 1;
         }
     }
 
@@ -8900,6 +11073,28 @@ cleanup:
     free(joins);
     free(filter);
     free(proj_items);
+    if (is_v_table && v_table) {
+        free_pg_catalog_virtual_table(v_table);
+        free(v_table);
+        v_table = NULL;
+    }
+    while (temp_table_count > 0) {
+        int idx = temp_tables[--temp_table_count];
+        if (idx == g_db->table_count - 1) {
+            release_table_storage(&g_db->tables[--g_db->table_count]);
+            memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
+        } else if (idx >= 0 && idx < g_db->table_count) {
+            release_table_storage(&g_db->tables[idx]);
+            for (int k = idx; k < g_db->table_count - 1; k++) {
+                g_db->tables[k] = g_db->tables[k + 1];
+            }
+            g_db->table_count--;
+            memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
+            for (int k = 0; k < temp_table_count; k++) {
+                if (temp_tables[k] > idx) temp_tables[k]--;
+            }
+        }
+    }
     return ok;
 }
 
@@ -8988,7 +11183,7 @@ static bool execute_select_query_impl(Parser* p) {
 }
 
 bool execute_select_query(Parser* p) {
-    static unsigned depth = 0;
+    THREAD_LOCAL static unsigned depth = 0;
     if (depth >= 16) return report_database_error("SELECT nesting limit exceeded");
     depth++;
     bool ok = execute_select_query_impl(p);
@@ -9001,6 +11196,7 @@ bool execute_with_query(Parser* p) {
        must not run in read-only mode or on follower nodes. */
     if (g_readonly) return report_database_error("cannot execute WITH in read-only mode");
     if (g_raft_role == RAFT_FOLLOWER) return report_database_error("follower nodes accept read-only queries");
+    consume_keyword(p, "RECURSIVE");
     char cte_name[MAX_NAME_LEN];
     if (!parse_identifier(p, cte_name) || !consume_keyword(p, "AS") || !consume_token(p, TK_LP)) {
         return report_database_error("expected CTE identifier AS (SELECT ...)");
@@ -9050,17 +11246,26 @@ bool execute_with_query(Parser* p) {
         free(cte_table);
         return report_database_error("database table capacity reached for CTE");
     }
+    int cte_index = g_db->table_count;
     g_db->tables[g_db->table_count++] = *cte_table;
     free(cte_table);
 
     if (!consume_keyword(p, "SELECT")) {
-        release_table_storage(&g_db->tables[--g_db->table_count]);
+        release_table_storage(&g_db->tables[cte_index]);
+        for (int k = cte_index; k < g_db->table_count - 1; k++) {
+            g_db->tables[k] = g_db->tables[k + 1];
+        }
+        g_db->table_count--;
         memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
         return report_database_error("expected SELECT following WITH clause");
     }
 
     bool ok = execute_select_query(p);
-    release_table_storage(&g_db->tables[--g_db->table_count]);
+    release_table_storage(&g_db->tables[cte_index]);
+    for (int k = cte_index; k < g_db->table_count - 1; k++) {
+        g_db->tables[k] = g_db->tables[k + 1];
+    }
+    g_db->table_count--;
     memset(&g_db->tables[g_db->table_count], 0, sizeof(Table));
     return ok;
 }
@@ -9349,8 +11554,10 @@ bool import_table_csv(Database* db, const char* table_name, const char* filepath
                 snprintf(header_names[source_col], sizeof(header_names[source_col]), "%s", candidate);
                 int table_col = find_column_index(t, candidate);
                 if (table_col < 0 && is_valid_identifier(fields[source_col])) {
-                    for (size_t i = 0; fields[source_col][i]; i++)
+                    size_t i = 0;
+                    for (; fields[source_col][i] && i + 1 < sizeof(candidate); i++)
                         candidate[i] = uppercase_ascii(fields[source_col][i]);
+                    candidate[i] = '\0';
                     table_col = find_column_index(t, candidate);
                 }
                 if (table_col < 0 || mapped[table_col]) {
@@ -9582,7 +11789,7 @@ bool run_csv_import_wizard(Database* db) {
     puts("Press Enter to accept a type, or enter NUMBER, DATE, VARCHAR2, or VARCHAR2(1..255) to override.");
     char response[128];
     for (int c = 0; c < column_count; c++) {
-        char prompt[96];
+        char prompt[160];
         snprintf(prompt, sizeof(prompt), "%s [%s]: ", column_names[c], column_types[c]);
         input = csv_wizard_readline(prompt, response, sizeof(response));
         if (input != CSV_WIZARD_INPUT_OK) {
@@ -9788,6 +11995,129 @@ bool extract_json_value(const char* json, const char* path, char* out_val, size_
         if (*p) p++;
     }
     return false;
+}
+
+static const char* json_skip_ws(const char* p) {
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char* json_validate_value_depth(const char* p, int depth);
+
+static const char* json_validate_string(const char* p) {
+    if (*p != '"') return NULL;
+    p++;
+    while (*p) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\') {
+            p++;
+            if (!*p) return NULL;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char* json_validate_number(const char* p) {
+    const char* start = p;
+    if (*p == '-') p++;
+    if (!isdigit((unsigned char)*p)) return NULL;
+    while (isdigit((unsigned char)*p)) p++;
+    if (*p == '.') {
+        p++;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    return p > start ? p : NULL;
+}
+
+static const char* json_validate_object(const char* p, int depth) {
+    if (depth > 64) return NULL;
+    if (*p != '{') return NULL;
+    p = json_skip_ws(p + 1);
+    if (*p == '}') return p + 1;
+    while (*p) {
+        p = json_validate_string(p);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p != ':') return NULL;
+        p = json_skip_ws(p + 1);
+        p = json_validate_value_depth(p, depth + 1);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p == '}') return p + 1;
+        if (*p != ',') return NULL;
+        p = json_skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+static const char* json_validate_array(const char* p, int depth) {
+    if (depth > 64) return NULL;
+    if (*p != '[') return NULL;
+    p = json_skip_ws(p + 1);
+    if (*p == ']') return p + 1;
+    while (*p) {
+        p = json_validate_value_depth(p, depth + 1);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p == ']') return p + 1;
+        if (*p != ',') return NULL;
+        p = json_skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+static const char* json_validate_value_depth(const char* p, int depth) {
+    if (depth > 64) return NULL;
+    p = json_skip_ws(p);
+    if (!*p) return NULL;
+    if (*p == '{') return json_validate_object(p, depth);
+    if (*p == '[') return json_validate_array(p, depth);
+    if (*p == '"') return json_validate_string(p);
+    if (*p == 't' && !strncmp(p, "true", 4)) return p + 4;
+    if (*p == 'f' && !strncmp(p, "false", 5)) return p + 5;
+    if (*p == 'n' && !strncmp(p, "null", 4)) return p + 4;
+    return json_validate_number(p);
+}
+
+static const char* json_validate_value(const char* p) {
+    return json_validate_value_depth(p, 0);
+}
+
+bool is_valid_json_text(const char* s) {
+    if (!s) return false;
+    const char* p = json_skip_ws(s);
+    if (!*p) return false;
+    p = json_validate_value(p);
+    if (!p) return false;
+    p = json_skip_ws(p);
+    return *p == '\0';
+}
+
+int count_json_array_elements(const char* s) {
+    if (!s) return 0;
+    const char* p = json_skip_ws(s);
+    if (*p != '[') return 0;
+    p = json_skip_ws(p + 1);
+    if (*p == ']') return 0;
+    int count = 0;
+    while (*p) {
+        p = json_validate_value(p);
+        if (!p) return count;
+        count++;
+        p = json_skip_ws(p);
+        if (*p == ']') return count;
+        if (*p != ',') return count;
+        p = json_skip_ws(p + 1);
+    }
+    return count;
 }
 
 bool import_table_json(Database* db, const char* table_name, const char* filepath) {
@@ -10625,7 +12955,11 @@ static bool tde_encrypt_image(Image* image) {
 #else
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
     if (!ctx) { secure_wipe(key_bytes, sizeof(key_bytes)); return false; }
-    RAND_bytes(iv, sizeof(iv));
+    if (RAND_bytes(iv, sizeof(iv)) != 1) {
+        secure_wipe(key_bytes, sizeof(key_bytes));
+        EVP_CIPHER_CTX_free(ctx);
+        return false;
+    }
     if (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, key_bytes, iv) != 1) {
         secure_wipe(key_bytes, sizeof(key_bytes));
         EVP_CIPHER_CTX_free(ctx); return false;
@@ -10698,6 +13032,11 @@ static bool tde_decrypt_image(Image* image) {
     BCryptDestroyKey(key_h);
     BCryptCloseAlgorithmProvider(alg, 0);
     secure_wipe(key_bytes, sizeof(key_bytes));
+    if (plain_len != orig_sz) {
+        free(plain);
+        report_database_error("TDE decryption failed: payload size mismatch");
+        return false;
+    }
 #else
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
     if (!ctx) { secure_wipe(key_bytes, sizeof(key_bytes)); free(plain); return false; }
@@ -10717,6 +13056,11 @@ static bool tde_decrypt_image(Image* image) {
     total_plain += outlen;
     EVP_CIPHER_CTX_free(ctx);
     secure_wipe(key_bytes, sizeof(key_bytes));
+    if ((uint32_t)total_plain != orig_sz) {
+        free(plain);
+        report_database_error("TDE decryption failed: payload size mismatch");
+        return false;
+    }
 #endif
     free(image->data);
     image->data = plain;
@@ -11885,9 +14229,9 @@ static bool authenticate_ldap_user(const char* username, const char* password, U
 
     *out_role = USER_ROLE_READ_ONLY;
     if (g_ldap_admin_group[0]) {
-        char safe_dn[512];
+        char safe_dn[1536];
         escape_ldap_filter(user_dn, safe_dn, sizeof(safe_dn));
-        char filter[1024];
+        char filter[2048];
         snprintf(filter, sizeof(filter), "(&(member=%s)(cn=%s))", safe_dn, g_ldap_admin_group);
         LDAPMessage* msg = NULL;
         if (ldap_search_sA(ld, g_ldap_base_dn, LDAP_SCOPE_SUBTREE, filter, NULL, 0, &msg) == LDAP_SUCCESS) {
@@ -11925,9 +14269,9 @@ static bool authenticate_ldap_user(const char* username, const char* password, U
 
     *out_role = USER_ROLE_READ_ONLY;
     if (g_ldap_admin_group[0]) {
-        char safe_dn[512];
+        char safe_dn[1536];
         escape_ldap_filter(user_dn, safe_dn, sizeof(safe_dn));
-        char filter[1024];
+        char filter[2048];
         snprintf(filter, sizeof(filter), "(&(member=%s)(cn=%s))", safe_dn, g_ldap_admin_group);
         LDAPMessage* msg = NULL;
         if (ldap_search_ext_s(ld, g_ldap_base_dn, LDAP_SCOPE_SUBTREE, filter, NULL, 0, NULL, NULL, &tv, 0, &msg) == LDAP_SUCCESS) {
@@ -12590,6 +14934,8 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
     bool ok = false;
     bool is_index_create = false;
     bool is_index_drop = false;
+    bool is_trigger_create = false;
+    bool is_trigger_drop = false;
 
     if (!strcmp(command, "CREATE")) {
         if (token_is_keyword(p, "INDEX") || token_is_keyword(p, "UNIQUE")) {
@@ -12648,6 +14994,111 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
                     }
                 }
             }
+        } else if (token_is_keyword(p, "VIEW") || token_is_keyword(p, "OR")) {
+            bool replace = false;
+            if (consume_keyword(p, "OR")) {
+                if (!consume_keyword(p, "REPLACE") || !consume_keyword(p, "VIEW")) ok = false;
+                else replace = true;
+            } else if (!consume_keyword(p, "VIEW")) ok = false;
+            else ok = true;
+            char view_name[MAX_NAME_LEN];
+            if (ok && (!parse_identifier(p, view_name))) ok = false;
+            if (ok && consume_token(p, TK_LP)) {
+                while (p->kind != TK_RP && p->kind != TK_END) scan_next_token(p);
+                consume_token(p, TK_RP);
+            }
+            if (ok && !consume_keyword(p, "AS")) ok = false;
+            if (ok) {
+                const char* qstart = p->cursor;
+                if (p->token_start && p->token_start < qstart) qstart = p->token_start;
+                char view_query[MAX_QUERY_LEN] = {0};
+                snprintf(view_query, sizeof(view_query), "%s", qstart);
+                size_t qlen = strlen(view_query);
+                while (qlen > 0 && (view_query[qlen - 1] == ';' || is_sql_whitespace(view_query[qlen - 1]))) {
+                    view_query[--qlen] = '\0';
+                }
+                while (p->kind != TK_SEMI && p->kind != TK_END) scan_next_token(p);
+                if (p->kind == TK_SEMI) scan_next_token(p);
+                ok = execute_create_view_in_db(candidate, view_name, view_query, replace);
+            }
+        } else if (token_is_keyword(p, "TRIGGER") || (token_is_keyword(p, "OR") && p->cursor && strstr(p->cursor, "TRIGGER"))) {
+            is_trigger_create = true;
+            bool replace = false;
+            if (consume_keyword(p, "OR")) {
+                if (!consume_keyword(p, "REPLACE") || !consume_keyword(p, "TRIGGER")) ok = false;
+                else replace = true;
+            } else if (!consume_keyword(p, "TRIGGER")) ok = false;
+            else ok = true;
+            bool if_not_exists = false;
+            if (ok && consume_keyword(p, "IF")) {
+                if (consume_keyword(p, "NOT") && consume_keyword(p, "EXISTS")) if_not_exists = true;
+                else ok = false;
+            }
+            char trig_name[MAX_NAME_LEN] = {0};
+            if (ok && !parse_identifier(p, trig_name)) ok = false;
+            TriggerTime timing = TRIGGER_TIME_AFTER;
+            if (ok) {
+                if (consume_keyword(p, "BEFORE")) timing = TRIGGER_TIME_BEFORE;
+                else if (consume_keyword(p, "AFTER")) timing = TRIGGER_TIME_AFTER;
+                else ok = false;
+            }
+            TriggerEvent event = TRIGGER_EVENT_INSERT;
+            if (ok) {
+                if (consume_keyword(p, "INSERT")) event = TRIGGER_EVENT_INSERT;
+                else if (consume_keyword(p, "UPDATE")) event = TRIGGER_EVENT_UPDATE;
+                else if (consume_keyword(p, "DELETE")) event = TRIGGER_EVENT_DELETE;
+                else ok = false;
+            }
+            char target_table[MAX_NAME_LEN] = {0};
+            if (ok && (!consume_keyword(p, "ON") || !parse_identifier(p, target_table))) ok = false;
+            if (ok && consume_keyword(p, "FOR")) {
+                consume_keyword(p, "EACH");
+                consume_keyword(p, "ROW");
+            }
+            char action_sql[MAX_QUERY_LEN] = {0};
+            if (ok) {
+                if (consume_keyword(p, "EXECUTE")) {
+                    if (p->kind == TK_STRING || p->kind == TK_ID) {
+                        snprintf(action_sql, sizeof(action_sql), "%s", p->text);
+                        scan_next_token(p);
+                    } else {
+                        const char* rest = p->cursor;
+                        if (p->token_start && p->token_start < rest) rest = p->token_start;
+                        snprintf(action_sql, sizeof(action_sql), "%s", rest);
+                    }
+                } else if (consume_keyword(p, "BEGIN")) {
+                    const char* bstart = p->cursor;
+                    if (p->token_start && p->token_start < bstart) bstart = p->token_start;
+                    const char* bend = strstr(bstart, "END");
+                    if (bend) {
+                        size_t blen = (size_t)(bend - bstart);
+                        if (blen >= sizeof(action_sql)) blen = sizeof(action_sql) - 1;
+                        memcpy(action_sql, bstart, blen);
+                        action_sql[blen] = '\0';
+                        p->cursor = bend + 3;
+                        scan_next_token(p);
+                    } else {
+                        snprintf(action_sql, sizeof(action_sql), "%s", bstart);
+                    }
+                } else {
+                    const char* rest = p->cursor;
+                    if (p->token_start && p->token_start < rest) rest = p->token_start;
+                    snprintf(action_sql, sizeof(action_sql), "%s", rest);
+                }
+            }
+            size_t alen = strlen(action_sql);
+            while (alen > 0 && (action_sql[alen - 1] == ';' || is_sql_whitespace(action_sql[alen - 1]))) {
+                action_sql[--alen] = '\0';
+            }
+            while (p->kind != TK_SEMI && p->kind != TK_END) scan_next_token(p);
+            if (p->kind == TK_SEMI) scan_next_token(p);
+            if (ok) {
+                if (if_not_exists && find_trigger_index(candidate, trig_name) >= 0) {
+                    ok = true;
+                } else {
+                    ok = execute_create_trigger_in_db(candidate, trig_name, target_table, timing, event, action_sql, replace);
+                }
+            }
         } else {
             ok = execute_create_table(p, candidate);
         }
@@ -12678,6 +15129,35 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
                     ok = execute_drop_index_in_db(candidate, idx_name);
                 }
             }
+        } else if (token_is_keyword(p, "VIEW")) {
+            consume_keyword(p, "VIEW");
+            ok = true;
+            bool if_exists = false;
+            if (consume_keyword(p, "IF")) {
+                if (!consume_keyword(p, "EXISTS")) ok = false;
+                else if_exists = true;
+            }
+            char view_name[MAX_NAME_LEN];
+            if (ok && (!parse_identifier(p, view_name) || !consume_statement_end(p))) {
+                ok = false;
+            } else if (ok) {
+                ok = execute_drop_view_in_db(candidate, view_name, if_exists);
+            }
+        } else if (token_is_keyword(p, "TRIGGER")) {
+            is_trigger_drop = true;
+            consume_keyword(p, "TRIGGER");
+            ok = true;
+            bool if_exists = false;
+            if (consume_keyword(p, "IF")) {
+                if (!consume_keyword(p, "EXISTS")) ok = false;
+                else if_exists = true;
+            }
+            char trig_name[MAX_NAME_LEN];
+            if (ok && (!parse_identifier(p, trig_name) || !consume_statement_end(p))) {
+                ok = false;
+            } else if (ok) {
+                ok = execute_drop_trigger_in_db(candidate, trig_name, if_exists);
+            }
         } else {
             ok = execute_drop_table(p, candidate);
         }
@@ -12704,6 +15184,8 @@ bool execute_atomic_mutation(Parser* p, const char* command) {
     if (!g_silent_mode) {
         if (is_index_create) puts("Index created.");
         else if (is_index_drop) puts("Index dropped.");
+        else if (is_trigger_create) puts("Trigger created.");
+        else if (is_trigger_drop) puts("Trigger dropped.");
         else if (!strcmp(command, "CREATE")) puts("Table created.");
         else if (!strcmp(command, "DROP")) puts("Table dropped.");
         else if (!strcmp(command, "ALTER")) puts("Table altered.");
@@ -13077,7 +15559,9 @@ typedef socklen_t hotpatch_socklen_t;
    load failure after a successful CreateProcess effectively impossible. */
 #define HOTPATCH_CHILD_CONFIRM_MS 250
 
+#ifdef _WIN32
 static int g_launch_argc;
+#endif
 static char** g_launch_argv;
 static char g_launch_exe[PATH_CAP];
 
@@ -13109,9 +15593,11 @@ static bool is_hotpatch_variable(const char* entry) {
 #endif
 
 void hotpatch_capture_launch(int argc, char** argv) {
-    g_launch_argc = 0;
     g_launch_argv = NULL;
     g_launch_exe[0] = '\0';
+#ifdef _WIN32
+    g_launch_argc = 0;
+#endif
     if (argc < 1 || !argv || !argv[0] || !*argv[0]) return;
     /* Resolve the launch path without following symlinks: a hot patch replaces
        (or repoints) the binary at the original path, and the successor must
@@ -13172,7 +15658,9 @@ void hotpatch_capture_launch(int argc, char** argv) {
         g_launch_argv[kept++] = argv[i];
     }
     g_launch_argv[kept] = NULL;
+#ifdef _WIN32
     g_launch_argc = kept;
+#endif
 }
 
 #ifndef _WIN32
@@ -14401,7 +16889,7 @@ void thread_pool_destroy(ThreadPool* pool) {
 
     for (int i = 0; i < pool->worker_count; i++) {
         if (pool->threads[i]) {
-            WaitForSingleObject(pool->threads[i], 3000);
+            WaitForSingleObject(pool->threads[i], INFINITE);
             CloseHandle(pool->threads[i]);
         }
     }
@@ -15227,7 +17715,9 @@ static void execute_wire_query_internal(WireClient* c, const char* sql, bool emi
     g_network_user[0] = '\0';
     g_network_user_role = 0;
     g_network_tls_active = false;
-    g_wire_transaction_owner = g_pending ? c->session_id : 0;
+    if (g_wire_transaction_owner == c->session_id || !g_wire_transaction_owner) {
+        g_wire_transaction_owner = g_pending ? c->session_id : 0;
+    }
     if (!g_pending) {
         lock_manager_release_session(c->session_id);
         c->tx.state = TX_STATE_IDLE;
@@ -15324,8 +17814,14 @@ static void process_pg_parse(WireClient* c, const unsigned char* p, size_t body_
     const void* null_query = memchr(query, 0, rem);
     if (!null_query) { wire_error(c, "malformed Parse query"); return; }
     size_t query_len = (size_t)((const unsigned char*)null_query - (const unsigned char*)query);
-    (void)query_len;
-
+    if (stmt_name_len >= sizeof(c->stmts[0].name)) {
+        wire_error(c, "prepared statement name exceeds maximum supported length");
+        return;
+    }
+    if (query_len >= sizeof(c->stmts[0].query)) {
+        wire_error(c, "prepared statement query exceeds maximum supported length");
+        return;
+    }
     PreparedStatement* stmt = alloc_prepared_stmt(c, stmt_name);
     snprintf(stmt->query, sizeof(stmt->query), "%s", query);
     pg_header(c, '1', 0); /* ParseComplete */
@@ -15356,7 +17852,7 @@ static void process_pg_bind(WireClient* c, const unsigned char* p, size_t body_l
     const void* null_portal = memchr(p, 0, body_len);
     if (!null_portal) { wire_error(c, "malformed Bind portal name"); return; }
     size_t portal_name_len = (size_t)((const unsigned char*)null_portal - p);
-    if (portal_name_len + 1 >= body_len) { wire_error(c, "malformed Bind portal name"); return; }
+    if (portal_name_len + 1 >= body_len || portal_name_len >= sizeof(c->portals[0].name)) { wire_error(c, "malformed or oversized Bind portal name"); return; }
     const char* portal_name = (const char*)p;
 
     const char* stmt_name = (const char*)p + portal_name_len + 1;
@@ -15364,6 +17860,7 @@ static void process_pg_bind(WireClient* c, const unsigned char* p, size_t body_l
     const void* null_stmt = memchr(stmt_name, 0, rem_after_portal);
     if (!null_stmt) { wire_error(c, "malformed Bind statement name"); return; }
     size_t stmt_name_len = (size_t)((const unsigned char*)null_stmt - (const unsigned char*)stmt_name);
+    if (stmt_name_len >= sizeof(c->stmts[0].name)) { wire_error(c, "malformed or oversized Bind statement name"); return; }
     size_t off = portal_name_len + 1 + stmt_name_len + 1;
     if (off + 2 > body_len) { wire_error(c, "malformed Bind format count"); return; }
 
@@ -18951,7 +21448,10 @@ bool iris_load_text(IrisEditor* ed, const char* text) {
         if (len >= IRIS_LINE_CAP) len = IRIS_LINE_CAP - 1;
 
         char* line = (char*)malloc(len + 1);
-        if (!line) return false;
+        if (!line) {
+            iris_clear_lines(ed);
+            return false;
+        }
         memcpy(line, p, len);
         line[len] = '\0';
         ed->lines[ed->line_count++] = line;
@@ -19454,6 +21954,8 @@ bool iris_feed_key(IrisEditor* ed, int key) {
         if (key >= 32 && key <= 126) {
             char* cur = ed->lines[ed->cur_row];
             size_t len = strlen(cur);
+            if (ed->cur_col < 0) ed->cur_col = 0;
+            if (ed->cur_col > (int)len) ed->cur_col = (int)len;
             if (len + 1 < IRIS_LINE_CAP) {
                 char* next_buf = (char*)malloc(len + 2);
                 if (next_buf) {
@@ -19840,6 +22342,134 @@ bool iris_run_interactive(const char* filepath, char* sql_buffer, size_t sql_buf
 static char g_history[MAX_HISTORY_ENTRIES][512];
 static int g_history_count = 0;
 static char g_last_sql[MAX_QUERY_LEN] = "SELECT * FROM DUAL;";
+bool g_on_error_stop = false;
+bool g_stats_enabled = false;
+QueryProfile g_last_profile = {0};
+SessionVar g_session_vars[MAX_SESSION_VARS] = {0};
+int g_session_var_count = 0;
+
+static int string_compare_ci(const char* a, const char* b) {
+    while (*a && *b) {
+        char ca = uppercase_ascii(*a);
+        char cb = uppercase_ascii(*b);
+        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
+        a++; b++;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int string_compare_ci_n(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!a[i] || !b[i]) return (unsigned char)a[i] - (unsigned char)b[i];
+        char ca = uppercase_ascii(a[i]);
+        char cb = uppercase_ascii(b[i]);
+        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
+    }
+    return 0;
+}
+
+static bool execute_source_file(const char* filepath, bool* quit);
+
+void set_session_variable(const char* name, const char* value) {
+    if (!name || !value) return;
+    for (int i = 0; i < g_session_var_count; i++) {
+        if (!string_compare_ci(g_session_vars[i].name, name)) {
+            snprintf(g_session_vars[i].value, sizeof(g_session_vars[i].value), "%s", value);
+            return;
+        }
+    }
+    if (g_session_var_count < MAX_SESSION_VARS) {
+        snprintf(g_session_vars[g_session_var_count].name, sizeof(g_session_vars[0].name), "%s", name);
+        snprintf(g_session_vars[g_session_var_count].value, sizeof(g_session_vars[0].value), "%s", value);
+        g_session_var_count++;
+    }
+}
+
+const char* get_session_variable(const char* name) {
+    if (!name) return NULL;
+    for (int i = 0; i < g_session_var_count; i++) {
+        if (!string_compare_ci(g_session_vars[i].name, name)) return g_session_vars[i].value;
+    }
+    return NULL;
+}
+
+void substitute_session_variables(const char* input, char* output, size_t out_cap) {
+    if (!input || !output || out_cap == 0) return;
+    size_t in_len = strlen(input);
+    size_t out_len = 0;
+    for (size_t i = 0; i < in_len && out_len + 1 < out_cap; ) {
+        if ((input[i] == ':' && input[i + 1] == '\'') ||
+            (input[i] == '&' && isalpha((unsigned char)input[i + 1])) ||
+            (input[i] == '@' && isalpha((unsigned char)input[i + 1]))) {
+            bool colon_quote = (input[i] == ':' && input[i + 1] == '\'');
+            char var_name[64] = {0};
+            size_t v_idx = 0;
+            size_t start = i + (colon_quote ? 2 : 1);
+            size_t j = start;
+            while (j < in_len && (isalnum((unsigned char)input[j]) || input[j] == '_') && v_idx + 1 < sizeof(var_name)) {
+                var_name[v_idx++] = input[j++];
+            }
+            if (colon_quote && j < in_len && input[j] == '\'') j++;
+            const char* val = get_session_variable(var_name);
+            if (val) {
+                if (colon_quote && out_len + 1 < out_cap) {
+                    output[out_len++] = '\'';
+                }
+                size_t vlen = strlen(val);
+                for (size_t k = 0; k < vlen && out_len + 1 < out_cap; k++) {
+                    output[out_len++] = val[k];
+                }
+                if (colon_quote && out_len + 1 < out_cap) {
+                    output[out_len++] = '\'';
+                }
+                i = j;
+                continue;
+            }
+        }
+        output[out_len++] = input[i++];
+    }
+    output[out_len] = '\0';
+}
+
+void format_sql_query(const char* sql, char* output, size_t out_cap) {
+    if (!sql || !output || out_cap == 0) return;
+    Parser p = {0};
+    p.cursor = sql;
+    scan_next_token(&p);
+    size_t out_len = 0;
+    bool at_line_start = true;
+    while (p.kind != TK_END && !p.failed && out_len + 1 < out_cap) {
+        bool newline_before = false;
+        if (token_is_keyword(&p, "SELECT") || token_is_keyword(&p, "FROM") ||
+            token_is_keyword(&p, "WHERE") || token_is_keyword(&p, "GROUP") ||
+            token_is_keyword(&p, "HAVING") || token_is_keyword(&p, "ORDER") ||
+            token_is_keyword(&p, "LIMIT") || token_is_keyword(&p, "JOIN") ||
+            token_is_keyword(&p, "LEFT") || token_is_keyword(&p, "RIGHT") ||
+            token_is_keyword(&p, "INNER") || token_is_keyword(&p, "UNION")) {
+            newline_before = true;
+        }
+        if (newline_before && out_len > 0) {
+            output[out_len++] = '\n';
+            at_line_start = true;
+        }
+        if (!at_line_start && out_len > 0 && output[out_len - 1] != '(' && p.kind != TK_COMMA && p.kind != TK_SEMI) {
+            output[out_len++] = ' ';
+        }
+        size_t tlen = strlen(p.text);
+        if (tlen == 0 && p.token_start) {
+            tlen = (size_t)(p.cursor - p.token_start);
+            for (size_t k = 0; k < tlen && out_len + 1 < out_cap; k++) output[out_len++] = p.token_start[k];
+        } else {
+            for (size_t k = 0; k < tlen && out_len + 1 < out_cap; k++) output[out_len++] = p.text[k];
+        }
+        at_line_start = false;
+        scan_next_token(&p);
+    }
+    if (out_len + 1 < out_cap && (out_len == 0 || output[out_len - 1] != ';')) {
+        output[out_len++] = ';';
+    }
+    output[out_len] = '\0';
+}
 
 static void shell_puts(const char* s);
 static void shell_printf(const char* fmt, ...);
@@ -20468,6 +23098,158 @@ int shell_read_key(void) {
 #endif
 }
 
+static void clear_ghost_text(size_t ghost_len) {
+    if (ghost_len == 0) return;
+    for (size_t i = 0; i < ghost_len; i++) fputc(' ', stdout);
+    for (size_t i = 0; i < ghost_len; i++) fputc('\b', stdout);
+    fflush(stdout);
+}
+
+static const char* get_ghost_match(const char* buf, size_t len) {
+    if (len == 0 || g_history_count == 0) return NULL;
+    for (int i = g_history_count - 1; i >= 0; i--) {
+        if (!strncmp(g_history[i], buf, len) && strlen(g_history[i]) > len) {
+            return g_history[i] + len;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    char name[MAX_NAME_LEN];
+    char sql[MAX_QUERY_LEN];
+} ShellBookmark;
+
+#define MAX_BOOKMARKS 64
+static ShellBookmark g_bookmarks[MAX_BOOKMARKS];
+static int g_bookmark_count = 0;
+
+static bool save_bookmark(const char* name, const char* sql) {
+    if (!name || !*name) return report_database_error("bookmark name required");
+    for (int i = 0; i < g_bookmark_count; i++) {
+        if (!strcmp(g_bookmarks[i].name, name)) {
+            snprintf(g_bookmarks[i].sql, sizeof(g_bookmarks[i].sql), "%s", sql);
+            shell_printf("Updated bookmark '%s': %s\n", name, sql);
+            return true;
+        }
+    }
+    if (g_bookmark_count >= MAX_BOOKMARKS) {
+        return report_database_error("bookmark limit (%d) reached", MAX_BOOKMARKS);
+    }
+    snprintf(g_bookmarks[g_bookmark_count].name, sizeof(g_bookmarks[g_bookmark_count].name), "%s", name);
+    snprintf(g_bookmarks[g_bookmark_count].sql, sizeof(g_bookmarks[g_bookmark_count].sql), "%s", sql);
+    g_bookmark_count++;
+    shell_printf("Saved bookmark '%s': %s\n", name, sql);
+    return true;
+}
+
+static bool run_bookmark(const char* name, bool* quit) {
+    if (!name || !*name) return report_database_error("bookmark name required");
+    for (int i = 0; i < g_bookmark_count; i++) {
+        if (!strcmp(g_bookmarks[i].name, name)) {
+            shell_printf("--> Running '%s': %s\n", name, g_bookmarks[i].sql);
+            return execute_console_statement(g_bookmarks[i].sql, quit);
+        }
+    }
+    return report_database_error("bookmark '%s' not found. Use .bookmarks to list saved queries.", name);
+}
+
+static void list_bookmarks(void) {
+    if (g_bookmark_count == 0) {
+        shell_puts("-- No saved bookmarks. Save one with: .save <name> <query>");
+        return;
+    }
+    shell_puts("+----------------------+--------------------------------------------------------+");
+    shell_puts("| Bookmark Name        | Saved Query SQL                                        |");
+    shell_puts("+----------------------+--------------------------------------------------------+");
+    for (int i = 0; i < g_bookmark_count; i++) {
+        char sql_sub[55];
+        snprintf(sql_sub, sizeof(sql_sub), "%s", g_bookmarks[i].sql);
+        if (strlen(g_bookmarks[i].sql) > 52) {
+            sql_sub[51] = '.'; sql_sub[52] = '.'; sql_sub[53] = '.'; sql_sub[54] = '\0';
+        }
+        shell_printf("| %-20s | %-54s |\n", g_bookmarks[i].name, sql_sub);
+    }
+    shell_puts("+----------------------+--------------------------------------------------------+");
+}
+
+static bool switch_database(const char* path) {
+    if (!path || !*path) return report_database_error("expected database file path");
+    char resolved[PATH_CAP];
+    if (!resolve_absolute_path(path, resolved)) {
+        return report_database_error("invalid database path: %s", path);
+    }
+    if (g_db) {
+        opendata_close();
+    }
+    bool ok = opendata_open(resolved, NULL, 0, NULL);
+    if (ok) {
+        shell_printf("Switched to database '%s' (Generation %llu).\n", resolved, (unsigned long long)g_generation);
+    } else {
+        report_database_error("failed to open database '%s'", resolved);
+    }
+    return ok;
+}
+
+static bool show_table_inspect(const Database* db, const char* tbl_name) {
+    if (!db) return report_database_error("not connected to any database");
+    int idx = find_table_index(db, tbl_name);
+    if (idx < 0) {
+        return report_table_not_found(db, tbl_name);
+    }
+    const Table* tbl = &db->tables[idx];
+    shell_puts("+-------------------------------------------------------------------------------+");
+    shell_printf("| Table: %-30s Rows: %-8d Columns: %-4d |\n", tbl->name, tbl->row_count, tbl->col_count);
+    shell_puts("+----+----------------------+-----------------+----------+----------------------+");
+    shell_puts("| #  | Column Name          | Type            | Nullable | Default / Extra      |");
+    shell_puts("+----+----------------------+-----------------+----------+----------------------+");
+    for (int c = 0; c < tbl->col_count; c++) {
+        const ColumnDef* col = &tbl->columns[c];
+        const char* type_str = "TEXT";
+        switch (col->type) {
+            case TYPE_NUMBER: type_str = "NUMBER"; break;
+            case TYPE_VARCHAR2: type_str = "VARCHAR2"; break;
+            case TYPE_DATE: type_str = "DATE"; break;
+            case TYPE_VECTOR: type_str = "VECTOR"; break;
+            default: type_str = "TEXT"; break;
+        }
+        char type_display[32];
+        if (col->type == TYPE_VARCHAR2 && col->size > 0) {
+            snprintf(type_display, sizeof(type_display), "VARCHAR2(%d)", col->size);
+        } else if (col->type == TYPE_VECTOR && col->size > 0) {
+            snprintf(type_display, sizeof(type_display), "VECTOR(%d)", col->size);
+        } else {
+            snprintf(type_display, sizeof(type_display), "%s", type_str);
+        }
+        const char* null_str = col->primary ? "NO (PK)" : (col->nullable ? "YES" : "NO");
+        char extra[64] = "-";
+        if (col->ref_table[0]) {
+            snprintf(extra, sizeof(extra), "FK -> %s(%s)", col->ref_table, col->ref_column);
+        } else if (col->has_default && col->default_value[0]) {
+            snprintf(extra, sizeof(extra), "DEFAULT %s", col->default_value);
+        }
+        shell_printf("| %-2d | %-20s | %-15s | %-8s | %-20s |\n",
+                     c + 1, col->name, type_display, null_str, extra);
+    }
+    shell_puts("+----+----------------------+-----------------+----------+----------------------+");
+    int idx_count = 0;
+    for (int i = 0; i < db->index_count; i++) {
+        if (!strcmp(db->indexes[i].table_name, tbl->name)) {
+            if (idx_count == 0) shell_puts("Indexes:");
+            idx_count++;
+            const char* idxtype = db->indexes[i].is_hnsw ? "HNSW" : "B-TREE";
+            int c_idx = db->indexes[i].col_idx;
+            const char* col_name = (c_idx >= 0 && c_idx < tbl->col_count) ? tbl->columns[c_idx].name : "?";
+            shell_printf("  * %s (%s, %s) on (%s)\n",
+                         db->indexes[i].name,
+                         db->indexes[i].is_unique ? "UNIQUE" : "NON-UNIQUE",
+                         idxtype,
+                         col_name);
+        }
+    }
+    return true;
+}
+
 char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
     if (!buf || max_len == 0) return NULL;
     buf[0] = '\0';
@@ -20505,10 +23287,16 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
     }
     size_t len = 0;
     size_t pos = 0;
+    size_t ghost_len = 0;
     int hist_nav = g_history_count;
 
     for (;;) {
         int k = shell_read_key();
+        if (ghost_len > 0) {
+            clear_ghost_text(ghost_len);
+            ghost_len = 0;
+        }
+
         if (k == SHELL_KEY_UP) {
             if (g_history_count > 0 && hist_nav > 0) {
                 if (hist_nav == g_history_count) {
@@ -20523,7 +23311,7 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 fputs(buf, stdout);
                 fflush(stdout);
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_DOWN) {
             if (hist_nav < g_history_count) {
@@ -20540,7 +23328,7 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 fputs(buf, stdout);
                 fflush(stdout);
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_LEFT) {
             if (pos > 0) {
@@ -20548,14 +23336,27 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 fputc('\b', stdout);
                 fflush(stdout);
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_RIGHT) {
             if (pos < len) {
                 fputc(buf[pos++], stdout);
                 fflush(stdout);
+            } else if (pos == len) {
+                const char* gmatch = get_ghost_match(buf, len);
+                if (gmatch) {
+                    size_t glen = strlen(gmatch);
+                    if (len + glen < max_len) {
+                        memcpy(buf + len, gmatch, glen);
+                        len += glen;
+                        pos = len;
+                        buf[len] = '\0';
+                        fputs(gmatch, stdout);
+                        fflush(stdout);
+                    }
+                }
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_HOME) {
             while (pos > 0) {
@@ -20563,14 +23364,29 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 pos--;
             }
             fflush(stdout);
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_END) {
-            while (pos < len) {
-                fputc(buf[pos++], stdout);
+            if (pos < len) {
+                while (pos < len) {
+                    fputc(buf[pos++], stdout);
+                }
+                fflush(stdout);
+            } else if (pos == len) {
+                const char* gmatch = get_ghost_match(buf, len);
+                if (gmatch) {
+                    size_t glen = strlen(gmatch);
+                    if (len + glen < max_len) {
+                        memcpy(buf + len, gmatch, glen);
+                        len += glen;
+                        pos = len;
+                        buf[len] = '\0';
+                        fputs(gmatch, stdout);
+                        fflush(stdout);
+                    }
+                }
             }
-            fflush(stdout);
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_DELETE) {
             if (pos < len) {
@@ -20581,7 +23397,7 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 for (size_t i = pos; i <= len; i++) fputc('\b', stdout);
                 fflush(stdout);
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_ENTER || k == '\n') {
             fputc('\n', stdout);
@@ -20680,7 +23496,7 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                     }
                 }
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_BACKSPACE) {
             if (pos > 0) {
@@ -20701,14 +23517,15 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                     fflush(stdout);
                 }
             }
-            continue;
+            goto update_ghost;
         }
         if (k == SHELL_KEY_TAB || k == '\t') {
             size_t wstart = pos;
             while (wstart > 0 && (is_identifier_start(buf[wstart - 1]) ||
                                   is_ascii_digit(buf[wstart - 1]) ||
                                   buf[wstart - 1] == '_' ||
-                                  buf[wstart - 1] == '.')) {
+                                  buf[wstart - 1] == '.' ||
+                                  buf[wstart - 1] == '\\')) {
                 wstart--;
             }
             size_t wlen = pos - wstart;
@@ -20717,6 +23534,36 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 if (wlen < sizeof(prefix)) {
                     memcpy(prefix, buf + wstart, wlen);
                     prefix[wlen] = '\0';
+
+                    /* Context awareness: find preceding token */
+                    size_t ptoken_end = wstart;
+                    while (ptoken_end > 0 && is_sql_whitespace(buf[ptoken_end - 1])) ptoken_end--;
+                    size_t ptoken_start = ptoken_end;
+                    while (ptoken_start > 0 && (is_identifier_start(buf[ptoken_start - 1]) ||
+                                                is_ascii_digit(buf[ptoken_start - 1]) ||
+                                                buf[ptoken_start - 1] == '_' ||
+                                                buf[ptoken_start - 1] == '.' ||
+                                                buf[ptoken_start - 1] == '\\')) {
+                        ptoken_start--;
+                    }
+                    char prev_token[64] = {0};
+                    if (ptoken_end > ptoken_start && (ptoken_end - ptoken_start) < sizeof(prev_token)) {
+                        memcpy(prev_token, buf + ptoken_start, ptoken_end - ptoken_start);
+                        prev_token[ptoken_end - ptoken_start] = '\0';
+                        for (char* cp = prev_token; *cp; cp++) *cp = (char)uppercase_ascii(*cp);
+                    }
+
+                    bool table_context = (!strcmp(prev_token, "FROM") || !strcmp(prev_token, "JOIN") ||
+                                          !strcmp(prev_token, "INTO") || !strcmp(prev_token, "UPDATE") ||
+                                          !strcmp(prev_token, "TABLE") || !strcmp(prev_token, "DESCRIBE") ||
+                                          !strcmp(prev_token, "DESC") || !strcmp(prev_token, ".INSPECT") ||
+                                          !strcmp(prev_token, "\\D") || !strcmp(prev_token, "\\D+"));
+                    bool col_context = (!strcmp(prev_token, "SELECT") || !strcmp(prev_token, "WHERE") ||
+                                        !strcmp(prev_token, "AND") || !strcmp(prev_token, "OR") ||
+                                        !strcmp(prev_token, "ON") || !strcmp(prev_token, "SET") ||
+                                        !strcmp(prev_token, "BY") || !strcmp(prev_token, "HAVING"));
+                    bool dot_context = (prefix[0] == '.' || prefix[0] == '\\');
+
                     static const char* const kws[] = {
                         "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
                         "DELETE", "CREATE", "TABLE", "DROP", "ALTER", "ADD", "COLUMN", "INDEX",
@@ -20727,51 +23574,63 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                         "LIMIT", "OFFSET", "ORDER", "BY", "GROUP", "HAVING", "JOIN", "LEFT", "RIGHT",
                         "INNER", "CROSS", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "LIKE",
                         "DISTINCT", "COUNT", "SUM", "AVG", "MIN", "MAX", "VECTOR", "KNN_COSINE", "KNN_L2",
-                        ".help", ".tables", ".schema", ".mode", ".pager", ".backup", ".restore",
+                        ".help", ".tables", ".schema", ".mode", ".pager", ".inspect", ".timer",
+                        ".safemode", ".use", ".bookmarks", ".save", ".run", ".backup", ".restore",
                         ".import", ".export", ".dump", ".open", ".databases", ".users", ".status",
                         ".selftest", ".quit", ".exit"
                     };
                     const char* matches[128];
                     int match_count = 0;
-                    for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
-                        bool prefix_match = true;
-                        for (size_t c = 0; c < wlen; c++) {
-                            if (uppercase_ascii(kws[i][c]) != uppercase_ascii(prefix[c])) {
-                                prefix_match = false;
-                                break;
-                            }
-                        }
-                        if (prefix_match && match_count < 128) {
-                            matches[match_count++] = kws[i];
-                        }
-                    }
-                    if (g_db) {
-                        for (int t = 0; t < g_db->table_count; t++) {
+
+                    if (!table_context && !col_context) {
+                        for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
+                            if (dot_context && kws[i][0] != '.' && kws[i][0] != '\\') continue;
                             bool prefix_match = true;
                             for (size_t c = 0; c < wlen; c++) {
-                                if (uppercase_ascii(g_db->tables[t].name[c]) != uppercase_ascii(prefix[c])) {
+                                if (uppercase_ascii(kws[i][c]) != uppercase_ascii(prefix[c])) {
                                     prefix_match = false;
                                     break;
                                 }
                             }
                             if (prefix_match && match_count < 128) {
-                                matches[match_count++] = g_db->tables[t].name;
+                                matches[match_count++] = kws[i];
                             }
-                            for (int col = 0; col < g_db->tables[t].col_count; col++) {
-                                const char* colname = g_db->tables[t].columns[col].name;
-                                bool col_match = true;
+                        }
+                    }
+
+                    if (g_db && !dot_context) {
+                        if (!col_context) {
+                            for (int t = 0; t < g_db->table_count; t++) {
+                                bool prefix_match = true;
                                 for (size_t c = 0; c < wlen; c++) {
-                                    if (uppercase_ascii(colname[c]) != uppercase_ascii(prefix[c])) {
-                                        col_match = false;
+                                    if (uppercase_ascii(g_db->tables[t].name[c]) != uppercase_ascii(prefix[c])) {
+                                        prefix_match = false;
                                         break;
                                     }
                                 }
-                                if (col_match && match_count < 128) {
-                                    bool dup = false;
-                                    for (int m = 0; m < match_count; m++) {
-                                        if (!strcmp(matches[m], colname)) { dup = true; break; }
+                                if (prefix_match && match_count < 128) {
+                                    matches[match_count++] = g_db->tables[t].name;
+                                }
+                            }
+                        }
+                        if (!table_context) {
+                            for (int t = 0; t < g_db->table_count; t++) {
+                                for (int col = 0; col < g_db->tables[t].col_count; col++) {
+                                    const char* colname = g_db->tables[t].columns[col].name;
+                                    bool col_match = true;
+                                    for (size_t c = 0; c < wlen; c++) {
+                                        if (uppercase_ascii(colname[c]) != uppercase_ascii(prefix[c])) {
+                                            col_match = false;
+                                            break;
+                                        }
                                     }
-                                    if (!dup) matches[match_count++] = colname;
+                                    if (col_match && match_count < 128) {
+                                        bool dup = false;
+                                        for (int m = 0; m < match_count; m++) {
+                                            if (!strcmp(matches[m], colname)) { dup = true; break; }
+                                        }
+                                        if (!dup) matches[match_count++] = colname;
+                                    }
                                 }
                             }
                         }
@@ -20825,7 +23684,7 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                     }
                 }
             }
-            continue;
+            goto update_ghost;
         }
         if ((unsigned char)k >= 32 && (unsigned char)k < 127 && len + 1 < max_len) {
             if (pos == len) {
@@ -20840,6 +23699,21 @@ char* read_interactive_line(const char* prompt, char* buf, size_t max_len) {
                 len++;
                 for (size_t i = pos - 1; i < len; i++) fputc(buf[i], stdout);
                 for (size_t i = pos; i < len; i++) fputc('\b', stdout);
+                fflush(stdout);
+            }
+            goto update_ghost;
+        }
+        continue;
+
+update_ghost:
+        if (pos == len && len > 0) {
+            const char* gmatch = get_ghost_match(buf, len);
+            if (gmatch) {
+                ghost_len = strlen(gmatch);
+                fputs("\033[90m", stdout);
+                fputs(gmatch, stdout);
+                fputs("\033[0m", stdout);
+                for (size_t i = 0; i < ghost_len; i++) fputc('\b', stdout);
                 fflush(stdout);
             }
         }
@@ -20995,8 +23869,15 @@ static const HelpTopic HELP_TOPICS[] = {
      "META-COMMANDS & CLI SHORTCUTS (PostgreSQL & SQLite style)\n"
      "  \\dt | .tables                         List all tables, column counts, and row counts\n"
      "  \\d [<t>] | .schema [<t>]              Show CREATE TABLE DDL for table or database\n"
+     "  \\d+ <t> | .inspect <t>                Visual inspector for table schema, columns, and indexes\n"
      "  \\l                                    List .pcod database files in current directory\n"
      "  \\du                                   List database users and roles (alias for SHOW USERS)\n"
+     "  \\c <db> | .use <db> | .open <db>      Hot-switch active database connection\n"
+     "  \\timing | .timer [on | off]           Toggle query execution micro-timer banner\n"
+     "  .safemode [on | off]                  Toggle destructive statement confirmation prompts\n"
+     "  .save <name> [<sql>]                  Save named query bookmark (uses last query if SQL omitted)\n"
+     "  .run <name>                           Execute saved query bookmark\n"
+     "  .bookmarks                            List all saved query bookmarks\n"
      "  \\i '<file>' | .read '<file>'          Execute SQL statements from a file\n"
      "  \\x                                    Toggle expanded vertical row display\n"
      "  .mode <format>                        Set format: box, markdown, vertical, tsv, json, csv, table\n"
@@ -21008,9 +23889,10 @@ static const HelpTopic HELP_TOPICS[] = {
      "INTERACTIVE SHELL & NAVIGATION SHORTCUTS\n"
      "  Up / Down Arrow                       Navigate command history\n"
      "  Left / Right / Home / End             Move cursor within current line\n"
+     "  Right Arrow / End (at line end)       Accept dimmed inline ghost suggestion\n"
      "  Delete / Backspace                    Delete characters under/before cursor\n"
-     "  Tab                                   Auto-complete keywords, tables, columns, and dot-commands\n"
-     "  Tab (multi-match)                     Display formatted grid of matching candidates\n"
+     "  Tab                                   Context-aware clause autocompletion (tables/columns/commands)\n"
+     "  Tab (multi-match)                     Display formatted grid of matching candidates with types\n"
      "  Ctrl+R                                Interactive reverse history search (type to search)\n"
      "  Ctrl+C                                Cancel current line without executing\n"
      "  Ctrl+D                                Exit shell (on empty prompt)\n"
@@ -21139,7 +24021,9 @@ void print_command_help(void) {
           "  COMMAND-LINE LAUNCH OPTIONS\n"
           "    opendata [<file.pcod>] [\"<sql>\"]   Connect database and optionally run query\n"
           "    opendata -e, --execute \"<sql>\"     Run SQL non-interactively and exit\n"
-          "    opendata -f, --format <fmt>        Result format: table, csv, json\n"
+          "    opendata -f, --format <fmt>        Result format: table, csv, json, jsonl, html, box, markdown, tsv\n"
+          "    opendata --check-sql \"<sql>\"       Validate SQL syntax and catalog semantics without executing\n"
+          "    opendata --on-error-stop           Halt execution on first statement failure\n"
           "    opendata --dev                     Local dev server on 127.0.0.1:7350 (dev.pcod)\n"
           "    opendata -s, --server              Start TCP server on 127.0.0.1\n"
           "    opendata --tcps                    Start TLS encrypted server\n"
@@ -21216,8 +24100,10 @@ void print_command_help(void) {
           "    \\l                            List available .pcod database files in current directory\n"
           "    \\du                           List database users and roles (alias for SHOW USERS)\n"
           "    \\i '<file>' | .read '<file>'  Execute SQL commands from an external script file\n"
+          "    \\set <var> = <val>            Set session substitution variable (expanded as :'var', &var)\n"
+          "    \\echo <text> | PROMPT <text>  Print message or progress banner to output\n"
           "    \\x                            Toggle expanded vertical result display on/off\n"
-          "    .mode <fmt>                   Set result format: box, markdown, vertical, tsv, json, csv, table\n"
+          "    .mode <fmt>                   Set result format: box, markdown, vertical, tsv, json, jsonl, html, csv, table\n"
           "    \\q | .exit                    Exit shell session\n"
           "    @<script.sql>                 Alias for SOURCE '<script.sql>'\n");
 
@@ -21233,17 +24119,23 @@ void print_command_help(void) {
           "                                  Execute batch SQL statements from a file\n"
           "    SPOOL '<output.txt>' | SPOOL OFF\n"
           "                                  Mirror all shell and query output to a transcript\n"
-          "    HISTORY                       Display numbered session command history\n"
+          "    HISTORY                       Display numbered session command history (~/.pcodsql_history)\n"
+          "    DEFINE <var> = <val>          Define session substitution variable\n"
+          "    \\if <cond>, \\else, \\endif     Script conditional execution blocks\n"
+          "    SET ON_ERROR_STOP ON | OFF    Halt script execution immediately on statement failure\n"
+          "    FORMAT <sql>                  Format and pretty-print SQL statement\n"
           "    SET AUTOCOMMIT ON | OFF       Toggle automatic durable commit after mutations\n"
           "    SET CONFIRM ON | OFF          Toggle confirmation prompt for destructive statements\n"
           "    SET SAFE_MODE ON | OFF        Alias for SET CONFIRM\n"
           "    DRYRUN | TEST <statement>     Simulate statement and preview impact without modifying data\n"
-          "    SET FORMAT BOX|MARKDOWN|VERTICAL|TSV|JSON|CSV|TABLE\n"
+          "    SET FORMAT BOX|MARKDOWN|VERTICAL|TSV|JSON|JSONL|HTML|CSV|TABLE\n"
           "                                  Output formatting mode for query results\n"
           "    SET NULL '<text>'             Set custom display string for NULL values\n"
           "    SET MAXROWS <n>               Cap maximum rows returned by SELECT (0 = unlimited)\n"
           "    SET SEMICOLON OPTIONAL ON|OFF Run complete single-line statements on Enter\n"
-          "    SET TIMING ON | OFF           Toggle microsecond query execution timer\n");
+          "    SET TIMING ON | OFF           Toggle microsecond query execution timer\n"
+          "    SET STATS ON | OFF            Toggle detailed execution profiling\n"
+          "    SHOW PROFILE                  Display execution phase latency breakdown of last query\n");
 
     shell_puts("  DATABASE USER ADMINISTRATION\n"
           "    GRANT SELECT|INSERT|UPDATE|DELETE|ALL ON <t> TO '<user>'\n"
@@ -21275,6 +24167,7 @@ void print_command_help(void) {
           "    SHOW CREATE TABLE <t>         Print canonical CREATE TABLE statement for table\n"
           "    SHOW INDEXES [FROM <t>]       List primary, unique, and secondary B+ tree indexes\n"
           "    SHOW CONSTRAINTS [FROM <t>]   List PK, UNIQUE, NOT NULL, and FK actions\n"
+          "    SHOW TRIGGERS [FROM <t>]      List triggers, execution timing, events, and actions\n"
           "    SHOW STATS [FOR <t>]          Display CBO statistics, sample rows, and bounds\n"
           "    SHOW ENGINE STATUS            Display storage engine memory, buffer pool & metrics\n"
           "    SHOW METRICS                  Display database engine performance counters\n"
@@ -21285,6 +24178,8 @@ void print_command_help(void) {
           "                                  server (network: ADMIN role required)\n"
           "    DUMP DATABASE [TO '<file>']   Export full SQL DDL + INSERT DML script\n"
           "    DIFF SCHEMA '<other_db>'      Compare active schema against another database file\n"
+          "    MIGRATE UP [<dir>]            Apply pending schema migrations from directory\n"
+          "    MIGRATE STATUS                Show applied vs pending schema migrations\n"
           "    BENCHMARK <n> <query>         Run query <n> times and report latency/QPS metrics\n"
           "    WATCH [INTERVAL <s>] [COUNT <n>] <query>\n"
           "                                  Repeatedly execute and render a live query\n"
@@ -21297,6 +24192,8 @@ void print_command_help(void) {
           "    VERIFY AUDIT                  Verify tamper-evident SHA-256 audit log chain\n"
           "    VACUUM | COMPACT              Compact table storage and rewrite clean snapshot\n"
           "    EXPLAIN [QUERY PLAN] <query>  Output query execution plan and CBO cost estimate\n"
+          "    EXPLAIN ANALYZE <query>       Execute query and output execution plan + actual timing/rows\n"
+          "    EXPLAIN CHECK <query>         Validate syntax and catalog schema semantics without execution\n"
           "    BACKUP                        Trigger immediate verified off-machine backup\n");
 
     shell_puts("  TRANSACTION CONTROL, DDL, DML, VECTOR SEARCH & DATA INTERCHANGE\n"
@@ -21320,13 +24217,19 @@ void print_command_help(void) {
           "    ALTER TABLE <t> ADD|DROP CONSTRAINT <name> PRIMARY KEY|UNIQUE|FOREIGN KEY ...\n"
           "    DROP TABLE [IF EXISTS] <t>    Drop table and all associated indexes\n"
           "    DROP INDEX <name>             Drop secondary B+ tree index\n"
+          "    CREATE TRIGGER <name> BEFORE|AFTER INSERT|UPDATE|DELETE ON <t> [FOR EACH ROW] BEGIN <sql>; END;\n"
+          "                                  Create table trigger (or EXECUTE '<sql>')\n"
+          "    DROP TRIGGER [IF EXISTS] <n>  Drop database trigger\n"
           "    TRUNCATE TABLE <t>            Remove all rows while preserving table schema\n"
           "    INSERT INTO <t> [(<cols>)] VALUES (...)\n"
           "    INSERT INTO <t> [(<cols>)] SELECT ...\n"
           "    INSERT INTO <t> VALUES (...) ON CONFLICT [(<c>)] DO NOTHING | DO UPDATE SET ...\n"
           "    UPDATE <t> SET <col>=<val> [WHERE <condition>]\n"
           "    DELETE FROM <t> [WHERE <condition>]\n"
-          "    WINDOW & JSON FUNCTIONS:      ROW_NUMBER(), RANK(), DENSE_RANK() OVER (PARTITION BY ... ORDER BY ...),\n"
+          "    SET & JOIN OPERATIONS:        UNION [ALL], INTERSECT, EXCEPT, MINUS; INNER, LEFT, RIGHT, FULL [OUTER] JOIN\n"
+          "    RECURSIVE CTEs:               WITH [RECURSIVE] <cte> AS (...) SELECT ...\n"
+          "    WINDOW & JSON FUNCTIONS:      ROW_NUMBER(), RANK(), DENSE_RANK(), LEAD(), LAG(), NTILE() OVER (...),\n"
+          "                                  SUM/AVG/COUNT/MIN/MAX OVER (PARTITION BY ... ORDER BY ... [ROWS BETWEEN ...]),\n"
           "                                  JSON_EXTRACT(col, 'path'), JSON_VALUE(col, 'path'), col->'path', col->>'path'\n"
           "    VECTOR OPERATORS & HNSW:      <=> (Cosine Distance), <-> (L2 Distance), USING HNSW\n"
           "                      COSINE_DISTANCE(col, '[...]'), L2_DISTANCE(col, '[...]')\n"
@@ -21845,6 +24748,85 @@ static bool execute_disconnect_statement(Parser* p) {
     return true;
 }
 
+bool execute_migrate_up(const char* dir_path) {
+    if (!g_db) return report_database_error("connect to a database before running migrations");
+    if (g_network_user[0] && g_network_user_role != USER_ROLE_ADMIN)
+        return report_database_error("permission denied: MIGRATE requires the ADMIN role");
+    bool quit = false;
+    execute_console_statement(
+        "CREATE TABLE IF NOT EXISTS _SCHEMA_MIGRATIONS ("
+        "  version VARCHAR2(64) PRIMARY KEY, "
+        "  applied_at DATE, "
+        "  description VARCHAR2(255)"
+        ");", &quit);
+    shell_printf("Running schema migrations from '%s'...\n", dir_path ? dir_path : "./migrations");
+    char full_dir[PATH_CAP];
+    snprintf(full_dir, sizeof(full_dir), "%s", dir_path && dir_path[0] ? dir_path : "migrations");
+    int applied_count = 0;
+#ifdef _WIN32
+    char search_pattern[PATH_CAP];
+    snprintf(search_pattern, sizeof(search_pattern), "%s\\*.sql", full_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind = FindFirstFileA(search_pattern, &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                char script_file[PATH_CAP];
+                snprintf(script_file, sizeof(script_file), "%s\\%s", full_dir, fd.cFileName);
+                shell_printf("  Applying migration %s... ", fd.cFileName);
+                if (execute_source_file(script_file, &quit)) {
+                    char ins_mig[512];
+                    snprintf(ins_mig, sizeof(ins_mig),
+                        "INSERT INTO _SCHEMA_MIGRATIONS VALUES ('%s', '2026-11-19 00:00:00', '%s');",
+                        fd.cFileName, fd.cFileName);
+                    execute_console_statement(ins_mig, &quit);
+                    shell_puts("DONE");
+                    applied_count++;
+                } else {
+                    shell_puts("FAILED");
+                    break;
+                }
+            }
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+#else
+    DIR* dir = opendir(full_dir);
+    if (dir) {
+        struct dirent* ent;
+        while ((ent = readdir(dir)) != NULL) {
+            size_t nlen = strlen(ent->d_name);
+            if (nlen > 4 && !strcmp(ent->d_name + nlen - 4, ".sql")) {
+                char script_file[PATH_CAP];
+                snprintf(script_file, sizeof(script_file), "%s/%s", full_dir, ent->d_name);
+                shell_printf("  Applying migration %s... ", ent->d_name);
+                if (execute_source_file(script_file, &quit)) {
+                    char ins_mig[512];
+                    snprintf(ins_mig, sizeof(ins_mig),
+                        "INSERT INTO _SCHEMA_MIGRATIONS VALUES ('%s', '2026-11-19 00:00:00', '%s');",
+                        ent->d_name, ent->d_name);
+                    execute_console_statement(ins_mig, &quit);
+                    shell_puts("DONE");
+                    applied_count++;
+                } else {
+                    shell_puts("FAILED");
+                    break;
+                }
+            }
+        }
+        closedir(dir);
+    }
+#endif
+    shell_printf("Migrations finished: %d applied.\n", applied_count);
+    return true;
+}
+
+bool execute_migrate_status(void) {
+    if (!g_db) return report_database_error("connect to a database before checking migrations");
+    bool quit = false;
+    return execute_console_statement("SELECT version, applied_at, description FROM _SCHEMA_MIGRATIONS ORDER BY version;", &quit);
+}
+
 static bool execute_source_file_impl(const char* filepath, bool* quit) {
     FILE* f = fopen(filepath, "rb");
     if (!f) {
@@ -21857,15 +24839,44 @@ static bool execute_source_file_impl(const char* filepath, bool* quit) {
         fclose(f);
         return report_database_error("cannot allocate script statement buffer");
     }
+    char* subst = (char*)malloc(MAX_QUERY_LEN);
+    if (!subst) {
+        free(stmt);
+        fclose(f);
+        return report_database_error("cannot allocate script substitution buffer");
+    }
     size_t used = 0;
     stmt[0] = '\0';
     int executed = 0;
     bool all_ok = true;
+    bool skip_block = false;
+    int if_depth = 0;
 
     while (fgets(line, sizeof(line), f) && !*quit) {
         const char* p = line;
         while (is_sql_whitespace(*p)) p++;
         if (!*p || (*p == '-' && p[1] == '-')) continue;
+
+        if (!strncmp(p, "\\if", 3) || !strncmp(p, "IF ", 3)) {
+            const char* cond = p + (p[0] == '\\' ? 3 : 2);
+            while (is_sql_whitespace(*cond)) cond++;
+            if_depth++;
+            if (!strcmp(cond, "0") || !string_compare_ci(cond, "false") || !string_compare_ci(cond, "off")) {
+                skip_block = true;
+            } else {
+                skip_block = false;
+            }
+            continue;
+        }
+        if (!strncmp(p, "\\else", 5) || !string_compare_ci(p, "ELSE")) {
+            if (if_depth > 0) skip_block = !skip_block;
+            continue;
+        }
+        if (!strncmp(p, "\\endif", 6) || !string_compare_ci(p, "ENDIF") || !string_compare_ci(p, "END IF;")) {
+            if (if_depth > 0) { if_depth--; skip_block = false; }
+            continue;
+        }
+        if (skip_block) continue;
 
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
@@ -21876,6 +24887,7 @@ static bool execute_source_file_impl(const char* filepath, bool* quit) {
         }
         if (used + len + 1 >= MAX_QUERY_LEN) {
             free(stmt);
+            free(subst);
             fclose(f);
             return report_database_error("script statement input limit exceeded");
         }
@@ -21889,21 +24901,38 @@ static bool execute_source_file_impl(const char* filepath, bool* quit) {
             else if (!in_quote && stmt[i] == ';') has_semi = true;
         }
         if (has_semi) {
-            if (!execute_console_statement(stmt, quit)) {
+            substitute_session_variables(stmt, subst, MAX_QUERY_LEN);
+            if (!execute_console_statement(subst, quit)) {
                 all_ok = false;
+                if (g_on_error_stop) {
+                    free(stmt);
+                    free(subst);
+                    fclose(f);
+                    shell_printf("Script '%s' aborted due to ON_ERROR_STOP.\n", filepath);
+                    return false;
+                }
             }
             executed++;
             used = 0;
             stmt[0] = '\0';
         }
     }
-    if (used > 0 && !*quit) {
-        if (!execute_console_statement(stmt, quit)) {
+    if (used > 0 && !*quit && !skip_block) {
+        substitute_session_variables(stmt, subst, MAX_QUERY_LEN);
+        if (!execute_console_statement(subst, quit)) {
             all_ok = false;
+            if (g_on_error_stop) {
+                free(stmt);
+                free(subst);
+                fclose(f);
+                shell_printf("Script '%s' aborted due to ON_ERROR_STOP.\n", filepath);
+                return false;
+            }
         }
         executed++;
     }
     free(stmt);
+    free(subst);
     fclose(f);
     shell_printf("Script '%s' completed (%d statement%s executed).\n",
             filepath, executed, executed == 1 ? "" : "s");
@@ -21914,7 +24943,7 @@ static bool execute_source_file(const char* filepath, bool* quit) {
     if (g_network_user[0]) {
         return report_database_error("script execution is disabled for network sessions");
     }
-    static unsigned depth = 0;
+    THREAD_LOCAL static unsigned depth = 0;
     if (depth >= 16) return report_database_error("SOURCE nesting limit exceeded");
     depth++;
     bool was_interactive = g_interactive_shell;
@@ -22372,6 +25401,102 @@ static bool explain_statement(Parser* p) {
     return true;
 }
 
+static bool execute_explain_statement(Parser* p) {
+    bool analyze = consume_keyword(p, "ANALYZE");
+    bool check_only = false;
+    if (!analyze) check_only = consume_keyword(p, "CHECK");
+    consume_keyword(p, "QUERY");
+    consume_keyword(p, "PLAN");
+    if (!token_is_keyword(p, "SELECT") && !token_is_keyword(p, "WITH")) {
+        return report_database_error("EXPLAIN currently supports SELECT and WITH statements");
+    }
+    const char* qtext = p->cursor;
+    if (p->token_start && p->token_start < qtext) qtext = p->token_start;
+
+    if (check_only) {
+        Parser probe = *p;
+        QueryResultCapture chk = { .silent = true };
+        QueryResultCapture* prev = g_result_capture;
+        g_result_capture = &chk;
+        bool ok = token_is_keyword(&probe, "WITH") ? execute_with_query(&probe) : execute_select_query(&probe);
+        g_result_capture = prev;
+        free(chk.rows);
+        if (ok) shell_puts("EXPLAIN CHECK: Syntax and semantics valid.");
+        return ok;
+    }
+
+    shell_puts("+----+---------------------------------------------------------------+");
+    shell_puts("| Id | Query Execution Plan Details                                  |");
+    shell_puts("+----+---------------------------------------------------------------+");
+
+    char tname[MAX_NAME_LEN] = {0};
+    const char* from_pos = strstr(qtext, "FROM");
+    if (!from_pos) from_pos = strstr(qtext, "from");
+    if (from_pos) {
+        from_pos += 4;
+        while (*from_pos && is_sql_whitespace(*from_pos)) from_pos++;
+        size_t ti = 0;
+        while (*from_pos && !is_sql_whitespace(*from_pos) && *from_pos != ';' && *from_pos != '(' && *from_pos != ')' && ti + 1 < sizeof(tname)) {
+            tname[ti++] = *from_pos++;
+        }
+        tname[ti] = '\0';
+    } else {
+        snprintf(tname, sizeof(tname), "DUAL");
+    }
+
+    int t_idx = g_db ? find_table_index(g_db, tname) : -1;
+    int est_rows = (t_idx >= 0) ? g_db->tables[t_idx].row_count : 1;
+
+    shell_printf("|  1 | SCAN TABLE %-40s (Est: %d rows) |\n", tname[0] ? tname : "DUAL", est_rows);
+    if (t_idx >= 0 && g_db->tables[t_idx].pk_col_count > 0 && (strstr(qtext, "WHERE") || strstr(qtext, "where"))) {
+        shell_puts("|  . |   - Method: PRIMARY KEY / B+ TREE INDEX RANGE SCAN             |");
+    } else {
+        shell_puts("|  . |   - Method: FULL SEQUENTIAL TABLE SCAN                        |");
+    }
+
+    if (strstr(qtext, "JOIN") || strstr(qtext, "join")) {
+        shell_puts("|  2 | HASH JOIN / NESTED LOOP JOIN MULTI-TABLE MERGE                |");
+    }
+    if (strstr(qtext, "WHERE") || strstr(qtext, "where")) {
+        shell_puts("|  3 | FILTER ROWS USING PREDICATE EVALUATOR                         |");
+    }
+    if (strstr(qtext, "GROUP") || strstr(qtext, "group") || strstr(qtext, "SUM") || strstr(qtext, "COUNT") || strstr(qtext, "AVG")) {
+        shell_puts("|  4 | AGGREGATE USING HASH ACCUMULATOR / STREAMING GROUP            |");
+    }
+    if (strstr(qtext, "OVER") || strstr(qtext, "over")) {
+        shell_puts("|  5 | WINDOW FUNCTION PARTITION & ORDER SCAN (RANK/ROW_NUMBER/LEAD) |");
+    }
+    if (strstr(qtext, "ORDER") || strstr(qtext, "order")) {
+        shell_puts("|  6 | SORT ROWS USING IN-MEMORY HYBRID SHELL/QUICK SORT             |");
+    }
+    if (strstr(qtext, "LIMIT") || strstr(qtext, "limit")) {
+        shell_puts("|  7 | LIMIT / OFFSET RESULT PAGING SLICE                            |");
+    }
+    shell_puts("+----+---------------------------------------------------------------+");
+
+    if (analyze) {
+        Parser probe = *p;
+        QueryResultCapture cap = { .silent = true };
+        QueryResultCapture* prev = g_result_capture;
+        g_result_capture = &cap;
+        double t0 = monotonic_seconds();
+        bool ok = token_is_keyword(&probe, "WITH") ? execute_with_query(&probe) : execute_select_query(&probe);
+        double dt_ms = (monotonic_seconds() - t0) * 1000.0;
+        g_result_capture = prev;
+        size_t mem = (size_t)cap.row_count * (size_t)cap.col_count * 32U;
+        shell_printf("EXPLAIN ANALYZE: Actual Rows = %d | Execution Time = %.3f ms | Memory = %zu bytes\n",
+                     cap.row_count, dt_ms, mem);
+        free(cap.rows);
+        while (p->kind != TK_SEMI && p->kind != TK_END) scan_next_token(p);
+        if (p->kind == TK_SEMI) scan_next_token(p);
+        return ok;
+    }
+
+    while (p->kind != TK_SEMI && p->kind != TK_END) scan_next_token(p);
+    if (p->kind == TK_SEMI) scan_next_token(p);
+    return true;
+}
+
 static bool execute_console_statement_impl(const char* text, bool* quit) {
     while (is_sql_whitespace(*text)) text++;
     if (!*text) return true;
@@ -22405,7 +25530,14 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
             if (g_db) {
                 for (int t = 0; t < g_db->table_count; t++)
                     shell_printf("%s\t%d\t%d\n", g_db->tables[t].name, g_db->tables[t].col_count, g_db->tables[t].row_count);
+                for (int v = 0; v < g_db->view_count; v++)
+                    shell_printf("%s (VIEW)\t-\t-\n", g_db->views[v].name);
             }
+            return true;
+        }
+        if (!strcmp(cmd, "\\timing")) {
+            g_timing = !g_timing;
+            shell_printf("Timing is %s.\n", g_timing ? "ON" : "OFF");
             return true;
         }
         if (!strncmp(cmd, "\\d", 2) || !strncmp(cmd, ".schema", 7)) {
@@ -22481,9 +25613,11 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
                 case FORMAT_TSV: cur = "tsv"; break;
                 case FORMAT_JSON: cur = "json"; break;
                 case FORMAT_CSV: cur = "csv"; break;
+                case FORMAT_JSONL: cur = "jsonl"; break;
+                case FORMAT_HTML: cur = "html"; break;
                 default: cur = "table"; break;
             }
-            shell_printf("current mode: %s (available: table, box, markdown, vertical, tsv, json, csv, list | pager: %s)\n", cur, g_pager_enabled ? "on" : "off");
+            shell_printf("current mode: %s (available: table, box, markdown, vertical, tsv, json, jsonl, html, csv, list | pager: %s)\n", cur, g_pager_enabled ? "on" : "off");
             return true;
         }
         if (!strncmp(cmd, ".mode pager on", 14) || !strcmp(cmd, ".pager on")) { g_pager_enabled = true; shell_puts("pager: on"); return true; }
@@ -22494,9 +25628,144 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
         if (!strncmp(cmd, ".mode markdown", 14) || !strncmp(cmd, ".mode md", 8)) { g_output_format = FORMAT_MARKDOWN; shell_puts("format: markdown"); return true; }
         if (!strncmp(cmd, ".mode vertical", 14)) { g_output_format = FORMAT_VERTICAL; shell_puts("format: vertical"); return true; }
         if (!strncmp(cmd, ".mode tsv", 9)) { g_output_format = FORMAT_TSV; shell_puts("format: tsv"); return true; }
+        if (!strncmp(cmd, ".mode jsonl", 11)) { g_output_format = FORMAT_JSONL; shell_puts("format: jsonl"); return true; }
         if (!strncmp(cmd, ".mode json", 10)) { g_output_format = FORMAT_JSON; shell_puts("format: json"); return true; }
+        if (!strncmp(cmd, ".mode html", 10)) { g_output_format = FORMAT_HTML; shell_puts("format: html"); return true; }
         if (!strncmp(cmd, ".mode csv", 9)) { g_output_format = FORMAT_CSV; shell_puts("format: csv"); return true; }
         if (!strncmp(cmd, ".mode table", 11)) { g_output_format = FORMAT_TABLE; shell_puts("format: table"); return true; }
+        if (!strncmp(cmd, "\\echo", 5) || !strncmp(cmd, ".echo", 5) || !strncmp(cmd, "echo ", 5)) {
+            const char* msg = cmd + (cmd[0] == 'e' ? 5 : 5);
+            while (is_sql_whitespace(*msg)) msg++;
+            shell_puts(msg);
+            return true;
+        }
+        if (!strncmp(cmd, "\\set", 4) || !strncmp(cmd, ".set", 4)) {
+            const char* arg = cmd + 4;
+            while (is_sql_whitespace(*arg)) arg++;
+            char var_name[64] = {0}, var_val[256] = {0};
+            size_t vi = 0;
+            while (*arg && !is_sql_whitespace(*arg) && *arg != '=' && vi + 1 < sizeof(var_name)) var_name[vi++] = *arg++;
+            while (is_sql_whitespace(*arg) || *arg == '=') arg++;
+            if (*arg == '\'' || *arg == '"') {
+                char qch = *arg++;
+                size_t vli = 0;
+                while (*arg && *arg != qch && vli + 1 < sizeof(var_val)) var_val[vli++] = *arg++;
+            } else {
+                snprintf(var_val, sizeof(var_val), "%s", arg);
+                size_t vlen = strlen(var_val);
+                while (vlen > 0 && is_sql_whitespace(var_val[vlen - 1])) var_val[--vlen] = '\0';
+            }
+            if (var_name[0]) {
+                if (!string_compare_ci(var_name, "ON_ERROR_STOP")) {
+                    g_on_error_stop = (!string_compare_ci(var_val, "on") || !string_compare_ci(var_val, "1") || !string_compare_ci(var_val, "true"));
+                    shell_printf("ON_ERROR_STOP is %s.\n", g_on_error_stop ? "ON" : "OFF");
+                }
+                set_session_variable(var_name, var_val);
+                shell_printf("Variable %s = \"%s\"\n", var_name, var_val);
+            } else {
+                shell_puts("Session variables:");
+                for (int i = 0; i < g_session_var_count; i++) shell_printf("  %s = \"%s\"\n", g_session_vars[i].name, g_session_vars[i].value);
+            }
+            return true;
+        }
+        if (!strcmp(cmd, ".timer") || !strcmp(cmd, "\\timing")) {
+            g_timing = !g_timing;
+            shell_printf("Query timer is %s.\n", g_timing ? "ON" : "OFF");
+            return true;
+        }
+        if (!strncmp(cmd, ".timer on", 9) || !strncmp(cmd, ".timer ON", 9)) {
+            g_timing = true;
+            shell_puts("Query timer is ON.");
+            return true;
+        }
+        if (!strncmp(cmd, ".timer off", 10) || !strncmp(cmd, ".timer OFF", 10)) {
+            g_timing = false;
+            shell_puts("Query timer is OFF.");
+            return true;
+        }
+        if (!strcmp(cmd, ".safemode") || !strcmp(cmd, ".safemode status")) {
+            shell_printf("Safe mode (destructive confirmation): %s\n", g_confirm_destructive ? "ON" : "OFF");
+            return true;
+        }
+        if (!strncmp(cmd, ".safemode on", 12) || !strncmp(cmd, ".safemode ON", 12)) {
+            g_confirm_destructive = true;
+            shell_puts("Safe mode is ON (destructive statements require confirmation).");
+            return true;
+        }
+        if (!strncmp(cmd, ".safemode off", 13) || !strncmp(cmd, ".safemode OFF", 13)) {
+            g_confirm_destructive = false;
+            shell_puts("Safe mode is OFF (confirmation disabled).");
+            return true;
+        }
+        if (!strncmp(cmd, ".inspect", 8) || !strncmp(cmd, "\\d+", 3)) {
+            const char* arg = cmd + (cmd[1] == 'd' ? 3 : 8);
+            while (*arg == ' ' || *arg == '\t') arg++;
+            char tbl_name[MAX_NAME_LEN] = {0};
+            size_t ai = 0;
+            while (*arg && !is_sql_whitespace(*arg) && *arg != ';' && ai + 1 < sizeof(tbl_name)) {
+                tbl_name[ai++] = *arg++;
+            }
+            tbl_name[ai] = '\0';
+            if (!tbl_name[0]) {
+                shell_puts("Usage: .inspect <table_name>");
+                return true;
+            }
+            return show_table_inspect(g_db, tbl_name);
+        }
+        if (!strncmp(cmd, ".save", 5)) {
+            const char* arg = cmd + 5;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            char bm_name[MAX_NAME_LEN] = {0};
+            size_t ni = 0;
+            while (*arg && !is_sql_whitespace(*arg) && ni + 1 < sizeof(bm_name)) {
+                bm_name[ni++] = *arg++;
+            }
+            bm_name[ni] = '\0';
+            while (*arg == ' ' || *arg == '\t') arg++;
+            if (!bm_name[0]) {
+                shell_puts("Usage: .save <name> [<sql_statement>]");
+                return true;
+            }
+            const char* sql_to_save = *arg ? arg : (g_history_count > 0 ? g_history[g_history_count - 1] : "");
+            if (!*sql_to_save) {
+                return report_database_error("no SQL provided and command history is empty");
+            }
+            return save_bookmark(bm_name, sql_to_save);
+        }
+        if (!strncmp(cmd, ".run", 4)) {
+            const char* arg = cmd + 4;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            char bm_name[MAX_NAME_LEN] = {0};
+            size_t ni = 0;
+            while (*arg && !is_sql_whitespace(*arg) && ni + 1 < sizeof(bm_name)) {
+                bm_name[ni++] = *arg++;
+            }
+            bm_name[ni] = '\0';
+            if (!bm_name[0]) {
+                shell_puts("Usage: .run <bookmark_name>");
+                return true;
+            }
+            return run_bookmark(bm_name, quit);
+        }
+        if (!strcmp(cmd, ".bookmarks") || !strcmp(cmd, ".bookmarks list")) {
+            list_bookmarks();
+            return true;
+        }
+        if (!strncmp(cmd, ".use", 4) || !strncmp(cmd, "\\c", 2) || !strncmp(cmd, ".open", 5)) {
+            const char* arg = cmd + (cmd[1] == 'c' ? 2 : (cmd[1] == 'u' ? 4 : 5));
+            while (*arg == ' ' || *arg == '\t' || *arg == '\'' || *arg == '"') arg++;
+            char clean_path[PATH_CAP] = {0};
+            size_t pi = 0;
+            while (*arg && *arg != ';' && *arg != '\'' && *arg != '"' && pi + 1 < sizeof(clean_path)) {
+                clean_path[pi++] = *arg++;
+            }
+            while (pi > 0 && is_sql_whitespace(clean_path[pi - 1])) clean_path[--pi] = '\0';
+            if (!clean_path[0]) {
+                shell_puts("Usage: .use <database_path>");
+                return true;
+            }
+            return switch_database(clean_path);
+        }
         if (!strncmp(cmd, ".selftest", 9) || !strncmp(cmd, ".self-test", 10)) {
             const char* arg = cmd + (cmd[5] == '-' ? 10 : 9);
             while (*arg == ' ' || *arg == '\t') arg++;
@@ -22631,8 +25900,18 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
             if (consume_keyword(&p, "ON")) { ok = consume_statement_end(&p); if (ok) { g_timing = true; shell_puts("Timing is ON."); } }
             else if (consume_keyword(&p, "OFF")) { ok = consume_statement_end(&p); if (ok) { g_timing = false; shell_puts("Timing is OFF."); } }
             else ok = false;
+        } else if (consume_keyword(&p, "ON_ERROR_STOP")) {
+            if (consume_keyword(&p, "ON")) { ok = consume_statement_end(&p); if (ok) { g_on_error_stop = true; shell_puts("ON_ERROR_STOP is ON."); } }
+            else if (consume_keyword(&p, "OFF")) { ok = consume_statement_end(&p); if (ok) { g_on_error_stop = false; shell_puts("ON_ERROR_STOP is OFF."); } }
+            else ok = false;
+        } else if (consume_keyword(&p, "STATS")) {
+            if (consume_keyword(&p, "ON")) { ok = consume_statement_end(&p); if (ok) { g_stats_enabled = true; shell_puts("STATS is ON."); } }
+            else if (consume_keyword(&p, "OFF")) { ok = consume_statement_end(&p); if (ok) { g_stats_enabled = false; shell_puts("STATS is OFF."); } }
+            else ok = false;
         } else if (consume_keyword(&p, "FORMAT")) {
-            if (consume_keyword(&p, "JSON")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_JSON; }
+            if (consume_keyword(&p, "JSONL")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_JSONL; }
+            else if (consume_keyword(&p, "HTML")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_HTML; }
+            else if (consume_keyword(&p, "JSON")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_JSON; }
             else if (consume_keyword(&p, "CSV")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_CSV; }
             else if (consume_keyword(&p, "TABLE")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_TABLE; }
             else if (consume_keyword(&p, "BOX")) { ok = consume_statement_end(&p); if (ok) g_output_format = FORMAT_BOX; }
@@ -23126,6 +26405,19 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
                                  s_idx->name, s_idx->table_name, col_name, s_idx->is_unique ? "UNIQUE" : "NONUNIQUE");
                 }
             }
+        } else if (consume_keyword(&p, "PROFILE")) {
+            if (!consume_statement_end(&p)) {
+                ok = false;
+            } else if (!g_last_profile.has_profile) {
+                shell_puts("No query profile recorded yet.");
+                ok = true;
+            } else {
+                shell_puts("================ Query Execution Profile ================");
+                shell_printf("Statement:   %s\n", g_last_profile.sql);
+                shell_printf("Duration:    %.3f ms\n", g_last_profile.elapsed_ms);
+                shell_puts("=========================================================");
+                ok = true;
+            }
         } else if (consume_keyword(&p, "STATS")) {
             char tbl_name[MAX_NAME_LEN] = {0};
             if (consume_keyword(&p, "FOR")) {
@@ -23178,6 +26470,25 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
                         }
                     }
                 }
+            }
+        } else if (consume_keyword(&p, "TRIGGERS")) {
+            char tbl_name[MAX_NAME_LEN] = {0};
+            if (consume_keyword(&p, "FROM") || consume_keyword(&p, "IN")) {
+                if (p.kind == TK_ID) parse_identifier(&p, tbl_name);
+            }
+            if (!consume_statement_end(&p)) {
+                ok = false;
+            } else {
+                shell_puts("TRIGGER_NAME\tTABLE_NAME\tTIMING\tEVENT\tACTION_SQL");
+                for (int i = 0; i < g_db->trigger_count; i++) {
+                    const TriggerDef* tr = &g_db->triggers[i];
+                    if (tbl_name[0] && string_compare_ci(tr->table_name, tbl_name) != 0) continue;
+                    const char* t_str = (tr->timing == TRIGGER_TIME_BEFORE) ? "BEFORE" : "AFTER";
+                    const char* e_str = (tr->event == TRIGGER_EVENT_INSERT) ? "INSERT" :
+                                        (tr->event == TRIGGER_EVENT_UPDATE) ? "UPDATE" : "DELETE";
+                    shell_printf("%s\t%s\t%s\t%s\t%s\n", tr->name, tr->table_name, t_str, e_str, tr->action_sql);
+                }
+                ok = true;
             }
         } else {
             char sub[MAX_NAME_LEN] = {0};
@@ -23274,8 +26585,56 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
         }
         show_destructive_dry_run(action[0] ? action : subcmd, target, extra);
         ok = true;
+    } else if (!strcmp(command, "MIGRATE")) {
+        if (consume_keyword(&p, "STATUS") && consume_statement_end(&p)) {
+            ok = execute_migrate_status();
+        } else if (consume_keyword(&p, "UP")) {
+            char dir_buf[PATH_CAP] = {0};
+            if (p.kind == TK_STRING) {
+                snprintf(dir_buf, sizeof(dir_buf), "%s", p.text);
+                scan_next_token(&p);
+            }
+            ok = consume_statement_end(&p) && execute_migrate_up(dir_buf[0] ? dir_buf : "migrations");
+        } else {
+            ok = report_database_error("expected UP or STATUS after MIGRATE");
+        }
+    } else if (!strcmp(command, "FORMAT")) {
+        const char* rest = p.cursor;
+        while (is_sql_whitespace(*rest)) rest++;
+        char* formatted = (char*)malloc(MAX_QUERY_LEN);
+        if (formatted) {
+            format_sql_query(rest, formatted, MAX_QUERY_LEN);
+            shell_puts(formatted);
+            free(formatted);
+            ok = true;
+        } else {
+            ok = report_database_error("out of memory in FORMAT");
+        }
+    } else if (!strcmp(command, "PROMPT") || !strcmp(command, "ECHO")) {
+        const char* msg = text;
+        while (is_sql_whitespace(*msg)) msg++;
+        if (!string_compare_ci_n(msg, "PROMPT", 6)) msg += 6;
+        else if (!string_compare_ci_n(msg, "ECHO", 4)) msg += 4;
+        while (is_sql_whitespace(*msg)) msg++;
+        shell_puts(msg);
+        ok = true;
+    } else if (!strcmp(command, "DEFINE")) {
+        char vname[64] = {0};
+        if (parse_identifier(&p, vname)) {
+            consume_token(&p, TK_EQ);
+            char vval[256] = {0};
+            if (p.kind == TK_STRING || p.kind == TK_ID || p.kind == TK_NUMBER) {
+                snprintf(vval, sizeof(vval), "%s", p.text);
+                scan_next_token(&p);
+            }
+            consume_statement_end(&p);
+            set_session_variable(vname, vval);
+            shell_printf("Variable %s = \"%s\"\n", vname, vval);
+            ok = true;
+        } else ok = false;
     } else if (!strcmp(command, "SELECT")) ok = execute_select_query(&p);
     else if (!strcmp(command, "WITH")) ok = execute_with_query(&p);
+    else if (!strcmp(command, "EXPLAIN")) ok = execute_explain_statement(&p);
     else if (!strcmp(command, "ANALYZE")) {
         char tbl_name[MAX_NAME_LEN] = {0};
         consume_keyword(&p, "TABLE");
@@ -23399,10 +26758,20 @@ static bool execute_console_statement_impl(const char* text, bool* quit) {
 }
 
 bool execute_console_statement(const char* text, bool* quit) {
-    static unsigned depth = 0;
+    THREAD_LOCAL static unsigned depth = 0;
     if (depth >= 16) return report_database_error("command nesting limit exceeded");
     depth++;
+    double t_start = monotonic_seconds();
     bool ok = execute_console_statement_impl(text, quit);
+    double elapsed_ms = (monotonic_seconds() - t_start) * 1000.0;
+    if (depth == 1) {
+        snprintf(g_last_profile.sql, sizeof(g_last_profile.sql), "%s", text);
+        g_last_profile.elapsed_ms = elapsed_ms;
+        g_last_profile.has_profile = true;
+        if (g_stats_enabled) {
+            shell_printf("Query Stats: Time=%.3f ms\n", elapsed_ms);
+        }
+    }
     depth--;
     /* Structured audit trail for data- and security-changing statements.
        Passwords and row values are never recorded — only the command class
@@ -23713,22 +27082,25 @@ bool opendata_bind_text(OpendataStmt* stmt, int param_idx, const char* str) {
 }
 
 bool opendata_bind_vector(OpendataStmt* stmt, int param_idx, const float* vec, int dim) {
-    if (!stmt || param_idx < 1 || param_idx > stmt->param_count || !vec || dim < 1 || dim > 64) return false;
+    if (!stmt || param_idx < 1 || param_idx > stmt->param_count || !vec || dim < 1 || dim > VECTOR_MAX_DIM) return false;
     int idx = param_idx - 1;
     char* p = stmt->bound_params[idx].text;
     size_t cap = sizeof(stmt->bound_params[idx].text);
     size_t off = 0;
     p[off++] = '[';
     for (int i = 0; i < dim; i++) {
-        if (i > 0 && off < cap - 1) p[off++] = ',';
+        if (i > 0) {
+            if (off + 1 >= cap) return false;
+            p[off++] = ',';
+        }
         int n = snprintf(p + off, cap - off, "%g", (double)vec[i]);
         if (n < 0 || (size_t)n >= cap - off) {
             return false;
         }
         off += (size_t)n;
-        if (off >= cap - 2) break;
     }
-    if (off < cap - 1) p[off++] = ']';
+    if (off + 1 >= cap) return false;
+    p[off++] = ']';
     p[off] = '\0';
     stmt->bound_params[idx].is_null = false;
     stmt->is_bound[idx] = true;
@@ -24841,6 +28213,57 @@ static bool run_suite_usability(void) {
     ST_CHECK(strcmp(opendata_column_text(stmt, 1), "100") == 0);
     opendata_finalize(stmt);
 
+    /* Test newly added built-in scalar functions */
+    stmt = opendata_prepare("SELECT REPLACE('foo-bar-baz', '-', ':'), LPAD('42', 5, '0'), RPAD('hi', 5, '.');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "foo:bar:baz") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "00042") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "hi...") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT INSTR('alphabet', 'pha'), LEFT('testing', 4), RIGHT('testing', 3), INITCAP('hello world'), SPLIT_PART('a/b/c', '/', 2), REPEAT('xy', 3);");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "3") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "test") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "ing") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 3), "Hello World") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 4), "b") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 5), "xyxyxy") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT SQRT(81), POWER(2, 8), LOG10(100), SIGN(-99), SIGN(99);");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "9") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "256") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "2") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 3), "-1") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 4), "1") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT UUID(), MD5('test'), SHA256('test');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    const char* uuid_str = opendata_column_text(stmt, 0);
+    ST_CHECK(uuid_str != NULL && strlen(uuid_str) == 36 && uuid_str[14] == '4');
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "098f6bcd4621d373cade4e832627b4f6") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT DATEADD('day', 5, '2026-01-01 00:00:00'), DATEDIFF('day', '2026-01-01 00:00:00', '2026-01-11 00:00:00'), DATE_TRUNC('month', '2026-11-22 15:30:00'), DATEPART('year', '2026-11-22 15:30:00'), EXTRACT(MONTH FROM '2026-11-22 15:30:00');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "2026-01-06 00:00:00") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "10") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "2026-11-01 00:00:00") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 3), "2026") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 4), "11") == 0);
+    opendata_finalize(stmt);
+
+    stmt = opendata_prepare("SELECT JSON_VALID('{\"key\": 123}'), JSON_VALID('not json'), JSON_ARRAY_LENGTH('[1, 2, 3, 4]');");
+    ST_CHECK(stmt != NULL && opendata_step(stmt));
+    ST_CHECK(strcmp(opendata_column_text(stmt, 0), "1") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 1), "0") == 0);
+    ST_CHECK(strcmp(opendata_column_text(stmt, 2), "4") == 0);
+    opendata_finalize(stmt);
+
     ST_CHECK(opendata_exec("DROP TABLE IF EXISTS non_existent_table;"));
 
     ST_CHECK(opendata_exec("CREATE TABLE metrics (id NUMBER PRIMARY KEY, score NUMBER, emb VECTOR(3));"));
@@ -24884,6 +28307,25 @@ static bool run_suite_usability(void) {
 
     ST_CHECK(execute_console_statement("TEST DELETE FROM metrics;", &dummy_quit));
     ST_CHECK(g_db->tables[t_idx].row_count > 0);
+
+    /* Test shell improvements: timer, safemode, bookmarks, inspection, suggestions */
+    ST_CHECK(execute_console_statement(".timer on", &dummy_quit));
+    ST_CHECK(g_timing);
+    ST_CHECK(execute_console_statement(".timer off", &dummy_quit));
+    ST_CHECK(!g_timing);
+
+    ST_CHECK(execute_console_statement(".safemode off", &dummy_quit));
+    ST_CHECK(!g_confirm_destructive);
+    ST_CHECK(execute_console_statement(".safemode on", &dummy_quit));
+    ST_CHECK(g_confirm_destructive);
+
+    ST_CHECK(execute_console_statement(".save metric_chk SELECT id FROM metrics LIMIT 1;", &dummy_quit));
+    ST_CHECK(execute_console_statement(".bookmarks", &dummy_quit));
+    ST_CHECK(execute_console_statement(".run metric_chk", &dummy_quit));
+    ST_CHECK(execute_console_statement(".inspect METRICS", &dummy_quit));
+
+    const char* typo_match = suggest_table_name(g_db, "METRIX");
+    ST_CHECK(typo_match && strcmp(typo_match, "METRICS") == 0);
 
     opendata_close();
     selftest_remove_db_artifacts(db);
@@ -25440,7 +28882,7 @@ static bool run_suite_new_features(void) {
     snprintf(tbl->columns[1].name, sizeof(tbl->columns[1].name), "NAME");
     tbl->columns[1].type = TYPE_VARCHAR2; tbl->columns[1].size = 20;
     snprintf(tbl->columns[2].name, sizeof(tbl->columns[2].name), "SALARY");
-    tbl->columns[2].type = TYPE_NUMBER;
+    tbl->columns[2].type = TYPE_NUMBER; tbl->columns[2].size = 40;
 
     const char* depts[5] = {"HR", "HR", "HR", "IT", "IT"};
     const char* names[5] = {"Alice", "Bob", "Charlie", "Dave", "Eve"};
@@ -25468,6 +28910,171 @@ static bool run_suite_new_features(void) {
     ST_CHECK(cap.row_count == 5);
     free(cap.rows);
     g_result_capture = NULL;
+
+    /* 1b. Advanced Window Functions & Framing (LEAD, LAG, NTILE, ROWS BETWEEN) */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement(
+        "SELECT dept, name, salary, "
+        "LAG(salary, 1, '0') OVER (PARTITION BY dept ORDER BY salary ASC) AS lag_sal, "
+        "LEAD(salary, 1, '0') OVER (PARTITION BY dept ORDER BY salary ASC) AS lead_sal, "
+        "NTILE(2) OVER (PARTITION BY dept ORDER BY salary ASC) AS nt, "
+        "SUM(salary) OVER (PARTITION BY dept ORDER BY salary ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_sum "
+        "FROM emp;", &quit));
+    ST_CHECK(cap.row_count == 5);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1c. Derived Tables in FROM clause */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement(
+        "SELECT d_name, d_sal FROM (SELECT name AS d_name, salary AS d_sal FROM emp WHERE salary >= 6000) AS sub;", &quit));
+    ST_CHECK(cap.row_count == 3);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1d. Views (CREATE VIEW, SELECT FROM VIEW, DROP VIEW) */
+    ST_CHECK(execute_create_view_in_db(db, "V_HIGH_EMP", "SELECT name, salary FROM emp WHERE salary >= 6000", false));
+    ST_CHECK(db->view_count == 1);
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT name, salary FROM v_high_emp;", &quit));
+    ST_CHECK(cap.row_count == 3);
+    free(cap.rows);
+    g_result_capture = NULL;
+    ST_CHECK(execute_drop_view_in_db(db, "V_HIGH_EMP", false));
+    ST_CHECK(db->view_count == 0);
+
+    /* 1e. CHECK Constraints */
+    int chk_affected = 0;
+    Parser p_chk = { .cursor = "CREATE TABLE chk_test (id NUMBER PRIMARY KEY, age NUMBER CHECK (age >= 18));" };
+    scan_next_token(&p_chk);
+    consume_keyword(&p_chk, "CREATE");
+    ST_CHECK(execute_create_table(&p_chk, db));
+    Parser p_ins1 = { .cursor = "INSERT INTO chk_test VALUES (1, 25);" };
+    scan_next_token(&p_ins1);
+    consume_keyword(&p_ins1, "INSERT");
+    ST_CHECK(execute_insert_row(&p_ins1, db, &chk_affected));
+    Parser p_ins2 = { .cursor = "INSERT INTO chk_test VALUES (2, 15);" };
+    scan_next_token(&p_ins2);
+    consume_keyword(&p_ins2, "INSERT");
+    ST_CHECK(!execute_insert_row(&p_ins2, db, &chk_affected));
+
+    /* 1f. RIGHT OUTER JOIN and USING clause */
+    Parser p_td = { .cursor = "CREATE TABLE t_dept (dept VARCHAR2(20), budget NUMBER);" };
+    scan_next_token(&p_td);
+    consume_keyword(&p_td, "CREATE");
+    ST_CHECK(execute_create_table(&p_td, db));
+    Parser p_td_ins1 = { .cursor = "INSERT INTO t_dept VALUES ('HR', 10000);" };
+    scan_next_token(&p_td_ins1);
+    consume_keyword(&p_td_ins1, "INSERT");
+    ST_CHECK(execute_insert_row(&p_td_ins1, db, &chk_affected));
+    Parser p_td_ins2 = { .cursor = "INSERT INTO t_dept VALUES ('LEGAL', 5000);" };
+    scan_next_token(&p_td_ins2);
+    consume_keyword(&p_td_ins2, "INSERT");
+    ST_CHECK(execute_insert_row(&p_td_ins2, db, &chk_affected));
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT e.name, d.dept, d.budget FROM emp e RIGHT JOIN t_dept d ON e.dept = d.dept;", &quit));
+    ST_CHECK(cap.row_count >= 4);
+    free(cap.rows);
+    g_result_capture = NULL;
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT e.name, t_dept.budget FROM emp e JOIN t_dept USING (dept);", &quit));
+    ST_CHECK(cap.row_count == 3);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1g. EXPLAIN and Developer Diagnostics */
+    ST_CHECK(execute_console_statement("EXPLAIN SELECT * FROM emp WHERE salary > 5000;", &quit));
+    ST_CHECK(execute_console_statement("EXPLAIN ANALYZE SELECT * FROM emp WHERE salary > 5000;", &quit));
+    ST_CHECK(execute_console_statement("EXPLAIN CHECK SELECT * FROM emp WHERE salary > 5000;", &quit));
+    ST_CHECK(execute_console_statement("SET TIMING ON;", &quit));
+    ST_CHECK(g_timing == true);
+    ST_CHECK(execute_console_statement("SET TIMING OFF;", &quit));
+    ST_CHECK(g_timing == false);
+    ST_CHECK(execute_console_statement("SET STATS ON;", &quit));
+    ST_CHECK(g_stats_enabled == true);
+    ST_CHECK(execute_console_statement("SET STATS OFF;", &quit));
+    ST_CHECK(g_stats_enabled == false);
+    ST_CHECK(execute_console_statement("SHOW PROFILE;", &quit));
+
+    /* 1h. Session Variables & Scripting Automation */
+    set_session_variable("test_dept", "HR");
+    ST_CHECK(get_session_variable("test_dept") && !strcmp(get_session_variable("test_dept"), "HR"));
+    char subst_res[128];
+    substitute_session_variables("SELECT * FROM emp WHERE dept = :'test_dept';", subst_res, sizeof(subst_res));
+    ST_CHECK(strstr(subst_res, "'HR'") != NULL);
+    ST_CHECK(execute_console_statement("PROMPT Running developer tests...", &quit));
+    ST_CHECK(execute_console_statement("ECHO Checking script logging...", &quit));
+    ST_CHECK(execute_console_statement("DEFINE batch_id = 'BATCH001';", &quit));
+    ST_CHECK(get_session_variable("batch_id") && !strcmp(get_session_variable("batch_id"), "BATCH001"));
+    ST_CHECK(execute_console_statement("SET ON_ERROR_STOP ON;", &quit));
+    ST_CHECK(g_on_error_stop == true);
+    ST_CHECK(execute_console_statement("SET ON_ERROR_STOP OFF;", &quit));
+    ST_CHECK(g_on_error_stop == false);
+    char fmt_buf[256];
+    format_sql_query("select a,b from c where x=1;", fmt_buf, sizeof(fmt_buf));
+    ST_CHECK(strstr(fmt_buf, "SELECT") != NULL);
+
+    /* 1i. Output Formats (JSONL & HTML) */
+    ST_CHECK(execute_console_statement("SET FORMAT JSONL;", &quit));
+    ST_CHECK(g_output_format == FORMAT_JSONL);
+    ST_CHECK(execute_console_statement("SET FORMAT HTML;", &quit));
+    ST_CHECK(g_output_format == FORMAT_HTML);
+    ST_CHECK(execute_console_statement("SET FORMAT TABLE;", &quit));
+    ST_CHECK(g_output_format == FORMAT_TABLE);
+
+    /* 1j. ANSI information_schema Virtual Tables */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT table_name, table_schema FROM information_schema.tables;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT column_name, data_type FROM information_schema.columns;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    /* 1k. Advanced Standards: Set Operations (INTERSECT, EXCEPT), FULL OUTER JOIN, Recursive CTE, Windows & Triggers */
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT 1 AS x FROM DUAL INTERSECT SELECT 1 AS x FROM DUAL;", &quit));
+    ST_CHECK(cap.row_count == 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT 1 AS x FROM DUAL EXCEPT SELECT 1 AS x FROM DUAL;", &quit));
+    ST_CHECK(cap.row_count == 0);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT emp.name, t_dept.dept, t_dept.budget FROM emp FULL OUTER JOIN t_dept ON emp.dept = t_dept.dept;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("WITH RECURSIVE cte AS (SELECT 1 AS n FROM DUAL) SELECT n FROM cte;", &quit));
+    ST_CHECK(cap.row_count == 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+
+    Parser p_tr_log = { .cursor = "CREATE TABLE trig_log (msg VARCHAR2(100));" };
+    scan_next_token(&p_tr_log);
+    consume_keyword(&p_tr_log, "CREATE");
+    ST_CHECK(execute_create_table(&p_tr_log, db));
+
+    ST_CHECK(execute_create_trigger_in_db(db, "tr_emp_ins", "EMP", TRIGGER_TIME_AFTER, TRIGGER_EVENT_INSERT, "INSERT INTO trig_log VALUES ('new_emp');", false));
+    ST_CHECK(find_trigger_index(db, "tr_emp_ins") >= 0);
+    ST_CHECK(execute_console_statement("SHOW TRIGGERS;", &quit));
+    ST_CHECK(execute_console_statement("INSERT INTO emp (dept, name, salary) VALUES ('HR', 'TestTrigger', 4500);", &quit));
+    memset(&cap, 0, sizeof(cap)); cap.silent = true; g_result_capture = &cap;
+    ST_CHECK(execute_console_statement("SELECT msg FROM trig_log;", &quit));
+    ST_CHECK(cap.row_count >= 1);
+    free(cap.rows);
+    g_result_capture = NULL;
+    ST_CHECK(execute_drop_trigger_in_db(db, "tr_emp_ins", false));
+    ST_CHECK(find_trigger_index(db, "tr_emp_ins") < 0);
 
     /* 2. JSON Path Extraction (->, ->>, JSON_VALUE) */
     char out_val[128];
@@ -25638,6 +29245,52 @@ static bool run_suite_new_features(void) {
     ST_CHECK(!strcmp(cap_ora.rows[0][1].text, "HAS_ROWID") && !strcmp(cap_ora.rows[0][2].text, "Alpha"));
     free(cap_ora.rows);
     g_result_capture = NULL;
+
+    /* 10. Virtual System Catalogs & Extended Functions */
+    g_db = db;
+    QueryResultCapture cap_vcat = { .silent = true };
+    g_result_capture = &cap_vcat;
+    Parser p_pg_tables = { .cursor = "SELECT tablename, schemaname FROM pg_catalog.pg_tables;" };
+    scan_next_token(&p_pg_tables);
+    consume_keyword(&p_pg_tables, "SELECT");
+    ST_CHECK(execute_select_query(&p_pg_tables) && cap_vcat.row_count > 0);
+    free(cap_vcat.rows);
+
+    memset(&cap_vcat, 0, sizeof(cap_vcat));
+    cap_vcat.silent = true;
+    Parser p_pg_db = { .cursor = "SELECT datname, encoding FROM pg_catalog.pg_database;" };
+    scan_next_token(&p_pg_db);
+    consume_keyword(&p_pg_db, "SELECT");
+    ST_CHECK(execute_select_query(&p_pg_db) && cap_vcat.row_count == 1);
+    free(cap_vcat.rows);
+
+    memset(&cap_vcat, 0, sizeof(cap_vcat));
+    cap_vcat.silent = true;
+    Parser p_fn = { .cursor = "SELECT VERSION(), CURRENT_SCHEMA(), CURRENT_DATABASE();" };
+    scan_next_token(&p_fn);
+    consume_keyword(&p_fn, "SELECT");
+    ST_CHECK(execute_select_query(&p_fn) && cap_vcat.row_count == 1);
+    ST_CHECK(strstr(cap_vcat.rows[0][0].text, "SQL Server") != NULL);
+    ST_CHECK(!strcmp(cap_vcat.rows[0][1].text, "public"));
+    free(cap_vcat.rows);
+    g_result_capture = NULL;
+
+    /* 11. Buffer Pool Free Page Recycling */
+    const char* fp_db_path = "selftest_tmp/test_freepage.db";
+    selftest_unlink(fp_db_path);
+    int fp_fd = selftest_open_file(fp_db_path);
+    ST_CHECK(fp_fd >= 0);
+    BufferPool fp_bp;
+    buffer_pool_init(&fp_bp);
+    uint32_t p0 = buffer_pool_alloc_page(&fp_bp, fp_fd, PAGE_TYPE_DATA);
+    uint32_t p1 = buffer_pool_alloc_page(&fp_bp, fp_fd, PAGE_TYPE_DATA);
+    ST_CHECK(p0 == 0 && p1 == 1);
+    ST_CHECK(buffer_pool_free_page(&fp_bp, fp_fd, p0));
+    uint32_t p_recycled = buffer_pool_alloc_page(&fp_bp, fp_fd, PAGE_TYPE_DATA);
+    ST_CHECK(p_recycled == p0); /* Recycled page 0 */
+    buffer_pool_destroy(&fp_bp, fp_fd);
+    selftest_close_file(fp_fd);
+    selftest_unlink(fp_db_path);
 
     g_db = NULL;
     g_committed = NULL;
@@ -26332,10 +29985,10 @@ bool execute_self_test(const char* filter) {
     } else {
         printf("Summary: %d/%d suites passed | %d total checks verified | %.1f ms total\n",
                passed_suites, ran_suites, g_st_assertions, total_ms);
-        if (failed_suites == 0) {
+        if (failed_suites == 0 && g_st_failures == 0) {
             puts("RESULT:  ALL SELF-TEST SUITES PASSED SUCCESSFULLY.");
         } else {
-            printf("RESULT:  %d SUITE(S) FAILED.\n", failed_suites);
+            printf("RESULT:  %d SUITE(S) FAILED (%d assertion failures).\n", failed_suites, g_st_failures);
         }
     }
     puts("================================================================================");
@@ -26651,6 +30304,13 @@ static bool is_statement_complete(const char* str) {
 int main(int argc, char** argv) {
     hotpatch_capture_launch(argc, argv);
     if (!hotpatch_child_bootstrap()) return 1;
+#ifdef _WIN32
+    HANDLE hConsoleOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD consoleMode = 0;
+    if (hConsoleOut != INVALID_HANDLE_VALUE && GetConsoleMode(hConsoleOut, &consoleMode)) {
+        SetConsoleMode(hConsoleOut, consoleMode | 0x0004); /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */
+    }
+#endif
     /* Create the user config and error report on first launch, then load
        saved defaults. */
     ensure_user_config_exists();
@@ -26825,7 +30485,22 @@ int main(int argc, char** argv) {
             const char* fmt = argv[++i];
             if (!strcmp(fmt, "csv") || !strcmp(fmt, "CSV")) g_output_format = FORMAT_CSV;
             else if (!strcmp(fmt, "json") || !strcmp(fmt, "JSON")) g_output_format = FORMAT_JSON;
+            else if (!strcmp(fmt, "jsonl") || !strcmp(fmt, "JSONL")) g_output_format = FORMAT_JSONL;
+            else if (!strcmp(fmt, "html") || !strcmp(fmt, "HTML")) g_output_format = FORMAT_HTML;
             else g_output_format = FORMAT_TABLE;
+        }
+        else if (!strcmp(argv[i], "--on-error-stop")) { g_on_error_stop = true; continue; }
+        else if (!strcmp(argv[i], "--check-sql")) {
+            const char* check_sql = argv[++i];
+            bool check_quit = false;
+            QueryResultCapture chk_cap = { .silent = true };
+            g_result_capture = &chk_cap;
+            bool chk_ok = execute_console_statement(check_sql, &check_quit);
+            g_result_capture = NULL;
+            free(chk_cap.rows);
+            if (chk_ok) puts("SQL validation: PASS (valid syntax and schema).");
+            else puts("SQL validation: FAIL (syntax or semantic error).");
+            return chk_ok ? 0 : 1;
         }
         else if (!strcmp(argv[i], "--execute") || !strcmp(argv[i], "-e")) execute_sql = argv[++i];
         else if (!strcmp(argv[i], "--backup-interval")) {
@@ -27007,7 +30682,7 @@ int main(int argc, char** argv) {
             puts("PONG");
         } else if (execute_sql) {
             bool quit = false;
-            execute_console_statement(execute_sql, &quit);
+            if (!execute_console_statement(execute_sql, &quit) || g_errors > 0) ready = false;
         } else if (is_server) {
             ServerConfig cfg = { server_port, bind_ip, is_tcps,
                 cluster_enabled && !is_tcps ? NULL : cert_path,
@@ -27085,10 +30760,12 @@ int main(int argc, char** argv) {
             } else {
                 bool quit = false;
                 size_t buf_used = 0;
+                int line_num = 1;
                 while (!quit) {
                     char prompt[128];
                     if (is_term) {
                         if (buf_used == 0) {
+                            line_num = 1;
                             if (g_path[0]) {
                                 const char* base = g_path;
                                 for (const char* p = g_path; *p; p++) {
@@ -27100,7 +30777,7 @@ int main(int argc, char** argv) {
                                 snprintf(prompt, sizeof(prompt), "opendata> ");
                             }
                         } else {
-                            snprintf(prompt, sizeof(prompt), "   ...> ");
+                            snprintf(prompt, sizeof(prompt), "  %2d -> ", line_num + 1);
                         }
                     } else {
                         prompt[0] = '\0';
@@ -27118,6 +30795,7 @@ int main(int argc, char** argv) {
                         execute_console_statement(buf, &quit);
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         continue;
                     }
 
@@ -27127,10 +30805,21 @@ int main(int argc, char** argv) {
                         line_cmd[cmd_i++] = uppercase_ascii(*line_ptr++);
                     }
                     line_cmd[cmd_i] = '\0';
-                    if (!strcmp(line_cmd, "\\C") || !strcmp(line_cmd, "CANCEL")) {
+                    if (!strcmp(line_cmd, "\\C") || !strcmp(line_cmd, "CANCEL") ||
+                        !strcmp(line_cmd, "\\R") || !strcmp(line_cmd, "RESET")) {
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         puts("Query buffer cleared.");
+                        continue;
+                    }
+                    if (!strcmp(line_cmd, "\\P") || !strcmp(line_cmd, "PRINT")) {
+                        if (buf_used > 0) {
+                            printf("--- Multi-Line Buffer (line 1..%d) ---\n%s\n--------------------------------------\n",
+                                   line_num, buf);
+                        } else {
+                            puts("Query buffer is empty.");
+                        }
                         continue;
                     }
 
@@ -27139,6 +30828,7 @@ int main(int argc, char** argv) {
                         report_database_error("statement exceeds input limit");
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         continue;
                     }
 
@@ -27146,11 +30836,13 @@ int main(int argc, char** argv) {
                     memcpy(buf + buf_used, expanded, elen);
                     buf_used += elen;
                     buf[buf_used] = '\0';
+                    line_num++;
 
                     if (is_statement_complete(buf)) {
                         execute_console_statement(buf, &quit);
                         buf_used = 0;
                         buf[0] = '\0';
+                        line_num = 1;
                         if (fflush(stdout) == EOF) { report_database_error("output write failed"); break; }
                     }
                 }

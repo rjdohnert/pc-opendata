@@ -165,7 +165,7 @@ void thread_pool_destroy(ThreadPool* pool) {
 
     for (int i = 0; i < pool->worker_count; i++) {
         if (pool->threads[i]) {
-            WaitForSingleObject(pool->threads[i], 3000);
+            WaitForSingleObject(pool->threads[i], INFINITE);
             CloseHandle(pool->threads[i]);
         }
     }

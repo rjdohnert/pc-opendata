@@ -281,8 +281,10 @@ bool import_table_csv(Database* db, const char* table_name, const char* filepath
                 snprintf(header_names[source_col], sizeof(header_names[source_col]), "%s", candidate);
                 int table_col = find_column_index(t, candidate);
                 if (table_col < 0 && is_valid_identifier(fields[source_col])) {
-                    for (size_t i = 0; fields[source_col][i]; i++)
+                    size_t i = 0;
+                    for (; fields[source_col][i] && i + 1 < sizeof(candidate); i++)
                         candidate[i] = uppercase_ascii(fields[source_col][i]);
+                    candidate[i] = '\0';
                     table_col = find_column_index(t, candidate);
                 }
                 if (table_col < 0 || mapped[table_col]) {
@@ -514,7 +516,7 @@ bool run_csv_import_wizard(Database* db) {
     puts("Press Enter to accept a type, or enter NUMBER, DATE, VARCHAR2, or VARCHAR2(1..255) to override.");
     char response[128];
     for (int c = 0; c < column_count; c++) {
-        char prompt[96];
+        char prompt[160];
         snprintf(prompt, sizeof(prompt), "%s [%s]: ", column_names[c], column_types[c]);
         input = csv_wizard_readline(prompt, response, sizeof(response));
         if (input != CSV_WIZARD_INPUT_OK) {
@@ -720,6 +722,129 @@ bool extract_json_value(const char* json, const char* path, char* out_val, size_
         if (*p) p++;
     }
     return false;
+}
+
+static const char* json_skip_ws(const char* p) {
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char* json_validate_value_depth(const char* p, int depth);
+
+static const char* json_validate_string(const char* p) {
+    if (*p != '"') return NULL;
+    p++;
+    while (*p) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\') {
+            p++;
+            if (!*p) return NULL;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char* json_validate_number(const char* p) {
+    const char* start = p;
+    if (*p == '-') p++;
+    if (!isdigit((unsigned char)*p)) return NULL;
+    while (isdigit((unsigned char)*p)) p++;
+    if (*p == '.') {
+        p++;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    return p > start ? p : NULL;
+}
+
+static const char* json_validate_object(const char* p, int depth) {
+    if (depth > 64) return NULL;
+    if (*p != '{') return NULL;
+    p = json_skip_ws(p + 1);
+    if (*p == '}') return p + 1;
+    while (*p) {
+        p = json_validate_string(p);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p != ':') return NULL;
+        p = json_skip_ws(p + 1);
+        p = json_validate_value_depth(p, depth + 1);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p == '}') return p + 1;
+        if (*p != ',') return NULL;
+        p = json_skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+static const char* json_validate_array(const char* p, int depth) {
+    if (depth > 64) return NULL;
+    if (*p != '[') return NULL;
+    p = json_skip_ws(p + 1);
+    if (*p == ']') return p + 1;
+    while (*p) {
+        p = json_validate_value_depth(p, depth + 1);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p == ']') return p + 1;
+        if (*p != ',') return NULL;
+        p = json_skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+static const char* json_validate_value_depth(const char* p, int depth) {
+    if (depth > 64) return NULL;
+    p = json_skip_ws(p);
+    if (!*p) return NULL;
+    if (*p == '{') return json_validate_object(p, depth);
+    if (*p == '[') return json_validate_array(p, depth);
+    if (*p == '"') return json_validate_string(p);
+    if (*p == 't' && !strncmp(p, "true", 4)) return p + 4;
+    if (*p == 'f' && !strncmp(p, "false", 5)) return p + 5;
+    if (*p == 'n' && !strncmp(p, "null", 4)) return p + 4;
+    return json_validate_number(p);
+}
+
+static const char* json_validate_value(const char* p) {
+    return json_validate_value_depth(p, 0);
+}
+
+bool is_valid_json_text(const char* s) {
+    if (!s) return false;
+    const char* p = json_skip_ws(s);
+    if (!*p) return false;
+    p = json_validate_value(p);
+    if (!p) return false;
+    p = json_skip_ws(p);
+    return *p == '\0';
+}
+
+int count_json_array_elements(const char* s) {
+    if (!s) return 0;
+    const char* p = json_skip_ws(s);
+    if (*p != '[') return 0;
+    p = json_skip_ws(p + 1);
+    if (*p == ']') return 0;
+    int count = 0;
+    while (*p) {
+        p = json_validate_value(p);
+        if (!p) return count;
+        count++;
+        p = json_skip_ws(p);
+        if (*p == ']') return count;
+        if (*p != ',') return count;
+        p = json_skip_ws(p + 1);
+    }
+    return count;
 }
 
 bool import_table_json(Database* db, const char* table_name, const char* filepath) {

@@ -217,6 +217,41 @@ bool buffer_pool_flush_all(BufferPool* bp, int fd) {
 
 uint32_t buffer_pool_alloc_page(BufferPool* bp, int fd, uint16_t page_type) {
     if (!bp) return UINT32_MAX;
+    /* First scan cached in-memory frames for a freed page to recycle without disk I/O */
+    for (uint32_t f = 0; f < bp->frame_count; f++) {
+        if (bp->frames[f].is_valid && bp->frames[f].pin_count == 0) {
+            const SlottedPageHeader* hdr = (const SlottedPageHeader*)((const void*)bp->frames[f].data);
+            if (hdr->page_type == PAGE_TYPE_FREE) {
+                uint32_t pid = bp->frames[f].page_id;
+                uint8_t* reuse = buffer_pool_fetch(bp, fd, pid, true);
+                if (reuse) {
+                    slotted_page_init(reuse, pid, page_type);
+                    buffer_pool_unpin(bp, pid, true);
+                    return pid;
+                }
+            }
+        }
+    }
+    /* Fallback scan over a bounded window of pages to avoid full-database disk thrashing */
+    uint32_t scan_limit = bp->page_count < 256 ? bp->page_count : 256;
+    for (uint32_t i = 0; i < scan_limit; i++) {
+        uint8_t* p = buffer_pool_fetch(bp, fd, i, false);
+        if (p) {
+            const SlottedPageHeader* hdr = (const SlottedPageHeader*)((const void*)p);
+            if (hdr->page_type == PAGE_TYPE_FREE) {
+                buffer_pool_unpin(bp, i, false);
+                uint8_t* reuse = buffer_pool_fetch(bp, fd, i, true);
+                if (reuse) {
+                    slotted_page_init(reuse, i, page_type);
+                    buffer_pool_unpin(bp, i, true);
+                    return i;
+                }
+            } else {
+                buffer_pool_unpin(bp, i, false);
+            }
+        }
+    }
+
     uint32_t new_page_id = bp->page_count++;
     uint8_t* page = buffer_pool_fetch(bp, fd, new_page_id, true);
     if (!page) {
@@ -226,6 +261,19 @@ uint32_t buffer_pool_alloc_page(BufferPool* bp, int fd, uint16_t page_type) {
     slotted_page_init(page, new_page_id, page_type);
     buffer_pool_unpin(bp, new_page_id, true);
     return new_page_id;
+}
+
+bool buffer_pool_free_page(BufferPool* bp, int fd, uint32_t page_id) {
+    if (!bp || page_id >= bp->page_count) return false;
+    uint8_t* page = buffer_pool_fetch(bp, fd, page_id, true);
+    if (!page) return false;
+    SlottedPageHeader* hdr = (SlottedPageHeader*)((void*)page);
+    hdr->page_type = PAGE_TYPE_FREE;
+    hdr->item_count = 0;
+    hdr->free_start = (uint16_t)sizeof(SlottedPageHeader);
+    hdr->free_end = (uint16_t)PAGE_SIZE;
+    buffer_pool_unpin(bp, page_id, true);
+    return true;
 }
 
 void buffer_pool_destroy(BufferPool* bp, int fd) {

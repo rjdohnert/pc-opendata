@@ -7,7 +7,8 @@
 #define HNSW_EF_CONSTRUCTION 64
 #define HNSW_EF_SEARCH 32
 #define HNSW_INITIAL_CAPACITY 64
-#define HNSW_MAX_NODES 4096
+#define HNSW_MAX_NODES 65536
+#define HNSW_MAX_DIM VECTOR_MAX_DIM
 
 typedef struct {
     int count;
@@ -17,7 +18,7 @@ typedef struct {
 typedef struct {
     int row_index;
     int top_layer;
-    float vector[64];
+    float vector[HNSW_MAX_DIM];
     int dim;
     HnswNeighborList layers[HNSW_MAX_LAYERS];
 } HnswGraphNode;
@@ -33,19 +34,51 @@ typedef struct {
 } HnswGraph;
 
 static float hnsw_calc_dist(const HnswGraph* g, const float* a, const float* b, int dim) {
-    int safe_dim = (dim > 64) ? 64 : (dim < 1 ? 1 : dim);
+    int safe_dim = (dim > HNSW_MAX_DIM) ? HNSW_MAX_DIM : (dim < 1 ? 1 : dim);
     if (g->metric == 1) {
-        /* L2 Euclidean Distance */
-        float sum = 0.0f;
-        for (int i = 0; i < safe_dim; i++) {
+        /* L2 Euclidean Distance with 4-way unrolling */
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+        int i = 0;
+        for (; i + 3 < safe_dim; i += 4) {
+            float d0 = a[i] - b[i];
+            float d1 = a[i+1] - b[i+1];
+            float d2 = a[i+2] - b[i+2];
+            float d3 = a[i+3] - b[i+3];
+            sum0 += d0 * d0;
+            sum1 += d1 * d1;
+            sum2 += d2 * d2;
+            sum3 += d3 * d3;
+        }
+        float sum = sum0 + sum1 + sum2 + sum3;
+        for (; i < safe_dim; i++) {
             float diff = a[i] - b[i];
             sum += diff * diff;
         }
         return sqrtf(sum);
     } else {
-        /* Cosine Distance: 1 - (a.b / (|a|*|b|)) */
-        float dot = 0.0f, na = 0.0f, nb = 0.0f;
-        for (int i = 0; i < safe_dim; i++) {
+        /* Cosine Distance: 1 - (a.b / (|a|*|b|)) with 4-way unrolling */
+        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+        float na0 = 0.0f, na1 = 0.0f, na2 = 0.0f, na3 = 0.0f;
+        float nb0 = 0.0f, nb1 = 0.0f, nb2 = 0.0f, nb3 = 0.0f;
+        int i = 0;
+        for (; i + 3 < safe_dim; i += 4) {
+            dot0 += a[i] * b[i];
+            dot1 += a[i+1] * b[i+1];
+            dot2 += a[i+2] * b[i+2];
+            dot3 += a[i+3] * b[i+3];
+            na0 += a[i] * a[i];
+            na1 += a[i+1] * a[i+1];
+            na2 += a[i+2] * a[i+2];
+            na3 += a[i+3] * a[i+3];
+            nb0 += b[i] * b[i];
+            nb1 += b[i+1] * b[i+1];
+            nb2 += b[i+2] * b[i+2];
+            nb3 += b[i+3] * b[i+3];
+        }
+        float dot = dot0 + dot1 + dot2 + dot3;
+        float na = na0 + na1 + na2 + na3;
+        float nb = nb0 + nb1 + nb2 + nb3;
+        for (; i < safe_dim; i++) {
             dot += a[i] * b[i];
             na += a[i] * a[i];
             nb += b[i] * b[i];
@@ -92,7 +125,7 @@ static void hnsw_insert_node_internal(HnswGraph* g, int row_idx, const float* ve
     node->row_index = row_idx;
     node->dim = dim;
     node->top_layer = hnsw_random_layer();
-    int copy_dim = dim < 64 ? dim : 64;
+    int copy_dim = (dim > HNSW_MAX_DIM) ? HNSW_MAX_DIM : (dim < 0 ? 0 : dim);
     memcpy(node->vector, vec, (size_t)copy_dim * sizeof(float));
 
     if (new_id == 0) {
@@ -176,11 +209,11 @@ bool hnsw_index_build(SecondaryIndex* idx, const Table* table, int col_idx) {
     g->entry_node = -1;
     g->max_layer = 0;
 
-    float vec[64];
+    float vec[HNSW_MAX_DIM];
     for (int r = 0; r < table->row_count; r++) {
         if (!table->rows[r].values[col_idx].is_null) {
             const char* txt = table->rows[r].values[col_idx].text;
-            int dim = parse_vector_floats(txt, vec, 64);
+            int dim = parse_vector_floats(txt, vec, HNSW_MAX_DIM);
             if (dim > 0) {
                 if (g->dim == 0) g->dim = dim;
                 hnsw_insert_node_internal(g, r, vec, dim);
@@ -201,8 +234,8 @@ void hnsw_index_insert_row(SecondaryIndex* idx, const Table* table, int row_idx)
     if (col_idx < 0 || col_idx >= table->col_count) return;
     if (table->rows[row_idx].values[col_idx].is_null) return;
 
-    float vec[64];
-    int dim = parse_vector_floats(table->rows[row_idx].values[col_idx].text, vec, 64);
+    float vec[HNSW_MAX_DIM];
+    int dim = parse_vector_floats(table->rows[row_idx].values[col_idx].text, vec, HNSW_MAX_DIM);
     if (dim > 0) {
         if (g->dim == 0) g->dim = dim;
         hnsw_insert_node_internal(g, row_idx, vec, dim);
@@ -354,8 +387,8 @@ bool execute_create_hnsw_index_in_db(Database* db, const char* idx_name, const c
 
     int c_idx = find_column_index(table, col_name);
     if (c_idx < 0) return report_database_error("column does not exist: %s", col_name);
-    if (table->columns[c_idx].type == TYPE_VECTOR && table->columns[c_idx].size > 64) {
-        return report_database_error("HNSW index supports maximum 64 vector dimensions (column has %d)", table->columns[c_idx].size);
+    if (table->columns[c_idx].type == TYPE_VECTOR && table->columns[c_idx].size > HNSW_MAX_DIM) {
+        return report_database_error("HNSW index supports maximum %d vector dimensions (column has %d)", HNSW_MAX_DIM, table->columns[c_idx].size);
     }
 
     if (db->index_count >= MAX_SECONDARY_INDEXES) {
